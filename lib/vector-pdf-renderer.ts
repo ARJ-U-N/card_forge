@@ -27,6 +27,9 @@ import {
   type PrintPage,
   type LayoutMode,
   getJsPDFFormat,
+  drawA3PlusMachineMarks,
+  queueClientModeCard,
+  flushClientModeCards,
 } from '@/lib/print-layout'
 import type { RenderedCard } from '@/lib/card-renderer'
 import {
@@ -1798,12 +1801,15 @@ export async function renderSheetToExistingPDF(
 
       await renderCardVectorAtSlot(pdf, cardDoc, cardConfig, member, drawX, drawY, slot.w, slot.h, false)
 
+      queueClientModeCard(config, drawX, drawY, slot.w, slot.h)
       if (isPortal) drawVectorWatermark(pdf, drawX, drawY, slot.w, slot.h)
       if (config.cardBorders) drawCardBorder(pdf, drawX, drawY, slot.w, slot.h)
       if (config.cropMarks) drawCropMarks(pdf, drawX, drawY, slot.w, slot.h)
     }
 
+    flushClientModeCards(pdf, config)
     if (hasAdj && adj.rotation !== 0) pdf.restoreGraphicsState()
+    if (config.paperSize === 'a3plus') drawA3PlusMachineMarks(pdf, layout.pageW, layout.pageH)
     pagesRendered.push(handle.pageCount - 1)
 
   } else if (config.printMode === 'duplex') {
@@ -1842,12 +1848,15 @@ export async function renderSheetToExistingPDF(
 
       await renderCardVectorAtSlot(pdf, frontDoc, cardConfig, member, drawX, drawY, slot.w, slot.h, false)
 
+      queueClientModeCard(config, drawX, drawY, slot.w, slot.h)
       if (isPortal) drawVectorWatermark(pdf, drawX, drawY, slot.w, slot.h)
       if (config.cardBorders) drawCardBorder(pdf, drawX, drawY, slot.w, slot.h)
       if (config.cropMarks) drawCropMarks(pdf, drawX, drawY, slot.w, slot.h)
     }
 
+    flushClientModeCards(pdf, config)
     if (hasFrontAdj && frontAdj.rotation !== 0) pdf.restoreGraphicsState()
+    if (config.paperSize === 'a3plus') drawA3PlusMachineMarks(pdf, layout.pageW, layout.pageH)
     pagesRendered.push(handle.pageCount - 1)
 
     // ── Back page ──
@@ -1887,12 +1896,15 @@ export async function renderSheetToExistingPDF(
 
       await renderCardVectorAtSlot(pdf, backDoc, cardConfig, member, drawX, drawY, bSlot.w, bSlot.h, false)
 
+      queueClientModeCard(config, drawX, drawY, bSlot.w, bSlot.h)
       if (isPortal) drawVectorWatermark(pdf, drawX, drawY, bSlot.w, bSlot.h)
       if (config.cardBorders) drawCardBorder(pdf, drawX, drawY, bSlot.w, bSlot.h)
       if (config.cropMarks) drawCropMarks(pdf, drawX, drawY, bSlot.w, bSlot.h)
     }
 
+    flushClientModeCards(pdf, config)
     if (hasBackAdj && backAdj.rotation !== 0) pdf.restoreGraphicsState()
+    if (config.paperSize === 'a3plus') drawA3PlusMachineMarks(pdf, layout.pageW, layout.pageH)
     pagesRendered.push(handle.pageCount - 1)
 
   } else {
@@ -1931,6 +1943,7 @@ export async function renderSheetToExistingPDF(
 
       // Front card
       await renderCardVectorAtSlot(pdf, frontDoc, cardConfig, member, drawX, drawY, slot.w, slot.h, false)
+      queueClientModeCard(config, drawX, drawY, slot.w, slot.h)
       if (isPortal) drawVectorWatermark(pdf, drawX, drawY, slot.w, slot.h)
       if (config.cardBorders) drawCardBorder(pdf, drawX, drawY, slot.w, slot.h)
       if (config.cropMarks) drawCropMarks(pdf, drawX, drawY, slot.w, slot.h)
@@ -1942,13 +1955,16 @@ export async function renderSheetToExistingPDF(
 
       if (backY + slot.h <= layout.pageH - config.margins.bottom) {
         await renderCardVectorAtSlot(pdf, backDoc, cardConfig, member, backX, backY, slot.w, slot.h, false)
+        queueClientModeCard(config, backX, backY, slot.w, slot.h)
         if (isPortal) drawVectorWatermark(pdf, backX, backY, slot.w, slot.h)
         if (config.cardBorders) drawCardBorder(pdf, backX, backY, slot.w, slot.h)
         if (config.cropMarks) drawCropMarks(pdf, backX, backY, slot.w, slot.h)
       }
     }
 
+    flushClientModeCards(pdf, config)
     if (hasAdj && adj.rotation !== 0) pdf.restoreGraphicsState()
+    if (config.paperSize === 'a3plus') drawA3PlusMachineMarks(pdf, layout.pageW, layout.pageH)
     pagesRendered.push(handle.pageCount - 1)
   }
 
@@ -2205,6 +2221,8 @@ export async function generateVectorPDF(input: VectorPDFInput): Promise<Blob> {
         false, // never per-card rotation — page-level /Rotate handles it
       )
 
+      queueClientModeCard(config, drawX, drawY, slot.w, slot.h)
+
       // Portal watermark overlay
       if (isPortal) {
         drawVectorWatermark(pdf as any, drawX, drawY, slot.w, slot.h)
@@ -2244,6 +2262,8 @@ export async function generateVectorPDF(input: VectorPDFInput): Promise<Blob> {
             false, // never per-card rotation
           )
 
+          queueClientModeCard(config, backX, backY, slot.w, slot.h)
+
           // Portal watermark overlay (back side-by-side)
           if (isPortal) {
             drawVectorWatermark(pdf as any, backX, backY, slot.w, slot.h)
@@ -2259,10 +2279,16 @@ export async function generateVectorPDF(input: VectorPDFInput): Promise<Blob> {
       }
     }
 
+    // Client Mode overlay (inside any adjustment transform)
+    flushClientModeCards(pdf, config)
+
     // Restore graphics state
     if (hasAdj && adj.rotation !== 0) {
       ; (pdf as any).restoreGraphicsState()
     }
+
+    // A3+ machine registration marks (A3+ only)
+    if (config.paperSize === 'a3plus') drawA3PlusMachineMarks(pdf, layout.pageW, layout.pageH)
 
     // Yield to main thread
     await new Promise((r) => setTimeout(r, 0))

@@ -79,6 +79,7 @@ export function BulkGeneratorView() {
   const [selectedFolderId, setSelectedFolderId] = useState<string>(
     isPortalUser && portalFolderId ? portalFolderId : '__all__',
   )
+  const [selectedSubfolderId, setSelectedSubfolderId] = useState<string>('__all__')
   const [selectedDesignId, setSelectedDesignId] = useState<string>('')
 
   // Search & pagination
@@ -122,8 +123,8 @@ export function BulkGeneratorView() {
     return unsub
   }, [workspaceId, selectedFolderId])
 
-  // Reset page when search/folder changes
-  useEffect(() => setCurrentPage(1), [search, selectedFolderId, rowsPerPage])
+  // Reset page when search/folder/subfolder changes
+  useEffect(() => setCurrentPage(1), [search, selectedFolderId, selectedSubfolderId, rowsPerPage])
 
   // Derive the Table Name column from the selected folder's roles
   const selectedFolder = useMemo(
@@ -135,11 +136,33 @@ export function BulkGeneratorView() {
     [selectedFolder?.tableColumnRoles],
   )
 
+  // Subfolders of the selected root folder
+  const subfolders = useMemo(() => {
+    if (!selectedFolder) return []
+    return folders
+      .filter((f) => f.parentFolderId === selectedFolder.id)
+      .sort((a, b) => a.name.localeCompare(b.name))
+  }, [folders, selectedFolder])
+
   // ── Filtering & pagination ────────────────────────────────────────────
   const filtered = useMemo(() => {
-    if (!search.trim()) return members
+    // 1. Sort by displayOrder to preserve Data Upload Session sequence
+    let list = [...members].sort((a, b) => {
+      const oa = a.displayOrder ?? Number.MAX_SAFE_INTEGER
+      const ob = b.displayOrder ?? Number.MAX_SAFE_INTEGER
+      if (oa !== ob) return oa - ob
+      return a.createdAt.localeCompare(b.createdAt)
+    })
+
+    // 2. Filter by subfolder if one is selected
+    if (selectedSubfolderId !== '__all__') {
+      list = list.filter((m) => m.subfolderId === selectedSubfolderId)
+    }
+
+    // 3. Apply search filter
+    if (!search.trim()) return list
     const q = search.toLowerCase()
-    return members.filter(
+    return list.filter(
       (m) =>
         m.firstName.toLowerCase().includes(q) ||
         m.lastName.toLowerCase().includes(q) ||
@@ -150,7 +173,7 @@ export function BulkGeneratorView() {
         // Also search all customFields values so dynamic table data is findable
         Object.values(m.customFields ?? {}).some((v) => v.toLowerCase().includes(q)),
     )
-  }, [members, search, tableNameCol])
+  }, [members, search, tableNameCol, selectedSubfolderId])
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / rowsPerPage))
   const paginated = filtered.slice(
@@ -407,7 +430,7 @@ export function BulkGeneratorView() {
         {/* Folder selector */}
         <div className="flex items-center gap-1.5">
           <FolderIcon className="size-4 text-muted-foreground" />
-          <Select value={selectedFolderId} onValueChange={(v) => { setSelectedFolderId(v); setCards([]) }}>
+          <Select value={selectedFolderId} onValueChange={(v) => { if (v) { setSelectedFolderId(v); setSelectedSubfolderId('__all__'); setCards([]) } }}>
             <SelectTrigger className="w-44 h-9 text-xs">
               <SelectValue placeholder="Select folder" />
             </SelectTrigger>
@@ -419,6 +442,24 @@ export function BulkGeneratorView() {
             </SelectContent>
           </Select>
         </div>
+
+        {/* Class subfolder selector */}
+        {subfolders.length > 0 && (
+          <div className="flex items-center gap-1.5">
+            <FolderIcon className="size-4 text-muted-foreground" />
+            <Select value={selectedSubfolderId} onValueChange={(v) => { if (v) { setSelectedSubfolderId(v); setCards([]) } }}>
+              <SelectTrigger className="w-44 h-9 text-xs">
+                <SelectValue placeholder="Select class" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__all__">All Classes</SelectItem>
+                {subfolders.map((sf) => (
+                  <SelectItem key={sf.id} value={sf.id}>{sf.name}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        )}
 
         {/* Design selector */}
         <div className="flex items-center gap-1.5">

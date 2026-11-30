@@ -176,7 +176,7 @@ export function shouldUseBatchedExport(
   cardOrientation: 'horizontal' | 'vertical' = 'horizontal',
   customCardMm?: { w: number; h: number },
 ): boolean {
-  if (config.paperSize !== 'a4' && config.paperSize !== 'a3' && config.paperSize !== '12x19') return false
+  if (config.paperSize !== 'a4' && config.paperSize !== 'a3' && config.paperSize !== '12x19' && config.paperSize !== 'a3plus') return false
   if (memberCount <= 0) return false
 
   const layout = calculateLayout(config, cardOrientation, customCardMm)

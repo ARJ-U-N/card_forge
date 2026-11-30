@@ -47,6 +47,7 @@ import {
   migratePrintConfig,
   type PrintConfig,
   type PaperSize,
+  applyPaperProfile,
   type PaperOrientation,
   type PrintMode,
   type LayoutMode,
@@ -104,7 +105,14 @@ export function PrintLayoutDialog({ cards, cardOrientation, cardWidthMm, cardHei
   const { user } = useAuth()
   const workspaceId = user?.workspaceId ?? ''
 
-  const [config, setConfig] = useState<PrintConfig>(DEFAULT_PRINT_CONFIG)
+  const [rawConfig, setConfig] = useState<PrintConfig>(DEFAULT_PRINT_CONFIG)
+  // Client Mode (client-proof rounded cards) — independent of watermark, default off
+  const [clientMode, setClientMode] = useState(false)
+  // A3+ locks its machine profile (gaps, margins, grid, marks); other sizes pass through unchanged
+  const config = useMemo(() => {
+    const c = applyPaperProfile(rawConfig)
+    return !!c.clientMode === clientMode ? c : { ...c, clientMode }
+  }, [rawConfig, clientMode])
   const [currentPage, setCurrentPage] = useState(1)
   const [exporting, setExporting] = useState(false)
   const [exportProgress, setExportProgress] = useState({ current: 0, total: 0, status: '' })
@@ -503,6 +511,7 @@ export function PrintLayoutDialog({ cards, cardOrientation, cardWidthMm, cardHei
                     <SelectItem value="a3">A3</SelectItem>
                     <SelectItem value="a4">A4</SelectItem>
                     <SelectItem value="12x19">12×19 in (24-Up)</SelectItem>
+                    <SelectItem value="a3plus">A3+ (Machine 24-Up)</SelectItem>
                     <SelectItem value="letter">Letter</SelectItem>
                     <SelectItem value="legal">Legal</SelectItem>
                   </SelectContent>
@@ -807,12 +816,18 @@ export function PrintLayoutDialog({ cards, cardOrientation, cardWidthMm, cardHei
             </Section>
 
             <Separator />
-            {!isPortal && (
-              <div className="flex items-center gap-2 py-1">
-                <Checkbox id="addWatermark" checked={addWatermark} onCheckedChange={(v) => setAddWatermark(!!v)} />
-                <label htmlFor="addWatermark" className="text-xs text-muted-foreground cursor-pointer select-none">Add Watermark</label>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 py-1">
+              {!isPortal && (
+                <div className="flex items-center gap-2">
+                  <Checkbox id="addWatermark" checked={addWatermark} onCheckedChange={(v) => setAddWatermark(!!v)} />
+                  <label htmlFor="addWatermark" className="text-xs text-muted-foreground cursor-pointer select-none">Add Watermark</label>
+                </div>
+              )}
+              <div className="flex items-center gap-2">
+                <Checkbox id="clientMode" checked={clientMode} onCheckedChange={(v) => setClientMode(!!v)} />
+                <label htmlFor="clientMode" className="text-xs text-muted-foreground cursor-pointer select-none">Client Mode</label>
               </div>
-            )}
+            </div>
             <div className="flex flex-col gap-1.5">
               <Button size="sm" onClick={handleExportPDF} disabled={exporting || cards.length === 0}>
                 {exporting ? <Spinner data-icon="inline-start" /> : <FileIcon data-icon="inline-start" />}

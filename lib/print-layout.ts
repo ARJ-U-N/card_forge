@@ -9,7 +9,7 @@ import { drawVectorWatermark } from './vector-pdf-renderer'
 // Configuration types
 // ---------------------------------------------------------------------------
 
-export type PaperSize = 'a3' | 'a4' | 'letter' | 'legal' | '12x19'
+export type PaperSize = 'a3' | 'a4' | 'letter' | 'legal' | '12x19' | 'a3plus'
 export type PaperOrientation = 'portrait' | 'landscape'
 export type PrintMode = 'front-only' | 'back-only' | 'duplex' | 'side-by-side'
 export type LayoutMode = 'automatic' | 'custom' | 'rotated-90'
@@ -56,6 +56,8 @@ export interface PrintConfig {
   backAdjustment: SideAdjustment
   /** Rotate the entire page 180° (single-sided: front-only / back-only) */
   rotatePage180: boolean
+  /** Client Mode: render cards as finished rounded ID cards for client proofs (default off) */
+  clientMode?: boolean
 }
 
 /** Migrate a config that may have the old single `gutter` field */
@@ -96,6 +98,8 @@ const PAPER_DIMS: Record<PaperSize, { w: number; h: number }> = {
   letter: { w: 215.9, h: 279.4 },
   legal: { w: 215.9, h: 355.6 },
   '12x19': { w: 304.8, h: 482.6 },
+  // A3+ machine profile sheet — per BEST IMPRESSIONS reference (864 × 1368 pt)
+  a3plus: { w: 304.8, h: 482.6 },
 }
 
 // CR-80 card (mm): 85.6 × 53.98 — used as defaults
@@ -134,6 +138,7 @@ export function calculateLayout(
   /** Custom card dimensions in mm. Falls back to CR-80. */
   customCardMm?: { w: number; h: number },
 ): PageLayout {
+  if (config.paperSize === 'a3plus') return calculateA3PlusLayout(config, cardOrientation, customCardMm)
   const paper = PAPER_DIMS[config.paperSize]
   const isRotated90 = config.layoutMode === 'rotated-90'
 
@@ -357,8 +362,214 @@ export function getJsPDFFormat(paperSize: PaperSize): string | [number, number] 
     case 'letter': return 'letter'
     case 'legal': return 'legal'
     case '12x19': return [304.8, 482.6]
+    case 'a3plus': return [304.8, 482.6]
     default: return 'a4'
   }
+}
+
+// ---------------------------------------------------------------------------
+// A3+ machine profile (BEST IMPRESSIONS CR80 24-up, front/back)
+// Source of truth: CR_80_24ups_Layout_{Portrait,Landscape}_FB_Reference.pdf
+// and BEST_IMPRESSIONS_Imposition_Technical_Specification.pdf.
+// Applies ONLY when paperSize === 'a3plus'. All other presets are untouched.
+// ---------------------------------------------------------------------------
+
+/** Portrait-space geometry (mm, origin top-left). Landscape is derived by
+ *  rotating the portrait sheet: (X, Y)_landscape = (y, SHEET_W − x). */
+const A3P = {
+  sheetW: 304.8,
+  cellW: 89, cellH: 57, cols: 3, rows: 8,
+  gapH: 2.25, gapV: 0,
+  marginLeft: 16.65, marginRight: 16.65, marginTop: 13.319, marginBottom: 13.281,
+  thickMm: 25.4 * 2.8346 / 72, // 1.0000 mm — A, B, D marks
+  thinMm: 25.4 * 1.7501 / 72,  // 0.6174 mm — C marks
+  // A — external vertical lines
+  outerV: { xs: [13.1502, 291.6498], y1: 4.8018, y2: 479.8018 },
+  // B — external horizontal row ticks (8 per side)
+  outerH: { y0: 41.8943, pitch: 57, count: 8, left: [2.4154, 13.2829], right: [291.5171, 297.8407] },
+  // C — internal vertical gutter marks
+  innerV: [
+    { x: 106.775, y1: 13.3132, y2: 38.3132 },
+    { x: 198.025, y1: 13.2808, y2: 38.2808 },
+    { x: 106.775, y1: 435.4851, y2: 467.4851 },
+    { x: 198.025, y1: 437.1722, y2: 469.1722 },
+  ],
+  // D — internal horizontal intersection marks (7 per gutter)
+  innerH: { y0: 70.3691, pitch: 57, count: 7, segs: [[103.7836, 109.7664], [195.0336, 201.0164]] },
+} as const
+
+/**
+ * Return the effective print config. For A3+ the machine profile is locked:
+ * H gap 2.25 mm, V gap 0 mm, exact margins, 3×8 (portrait) / 8×3 (landscape),
+ * no conventional crop marks. Every other paper size is returned unchanged.
+ */
+export function applyPaperProfile(config: PrintConfig): PrintConfig {
+  if (config.paperSize !== 'a3plus') return config
+  const landscape = config.orientation === 'landscape'
+  return {
+    ...config,
+    layoutMode: config.layoutMode === 'rotated-90' ? 'automatic' : config.layoutMode,
+    autoLayout: false,
+    cropMarks: false,
+    gutterH: landscape ? A3P.gapV : A3P.gapH,
+    gutterV: landscape ? A3P.gapH : A3P.gapV,
+    columns: landscape ? A3P.rows : A3P.cols,
+    rows: landscape ? A3P.cols : A3P.rows,
+    margins: landscape
+      ? { top: A3P.marginLeft, bottom: A3P.marginRight, left: A3P.marginTop, right: A3P.marginBottom }
+      : { top: A3P.marginTop, bottom: A3P.marginBottom, left: A3P.marginLeft, right: A3P.marginRight },
+  }
+}
+
+/** Fixed-pitch A3+ grid: each card is centred in its 89×57 (or 57×89) cell. */
+function calculateA3PlusLayout(
+  config: PrintConfig,
+  cardOrientation: 'horizontal' | 'vertical',
+  customCardMm?: { w: number; h: number },
+): PageLayout {
+  const landscape = config.orientation === 'landscape'
+  const paper = PAPER_DIMS.a3plus
+  const pageW = landscape ? paper.h : paper.w
+  const pageH = landscape ? paper.w : paper.h
+  const rawW = customCardMm?.w ?? CARD_W_MM
+  const rawH = customCardMm?.h ?? CARD_H_MM
+  const cardW = cardOrientation === 'vertical' ? rawH : rawW
+  const cardH = cardOrientation === 'vertical' ? rawW : rawH
+  const cellW = landscape ? A3P.cellH : A3P.cellW
+  const cellH = landscape ? A3P.cellW : A3P.cellH
+  const cols = landscape ? A3P.rows : A3P.cols
+  const rows = landscape ? A3P.cols : A3P.rows
+  const pitchX = cellW + (landscape ? A3P.gapV : A3P.gapH)
+  const pitchY = cellH + (landscape ? A3P.gapH : A3P.gapV)
+  const originX = landscape ? A3P.marginTop : A3P.marginLeft
+  const originY = landscape ? A3P.marginLeft : A3P.marginTop
+  const slots: CardSlot[] = []
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      slots.push({
+        x: originX + c * pitchX + (cellW - cardW) / 2,
+        y: originY + r * pitchY + (cellH - cardH) / 2,
+        w: cardW,
+        h: cardH,
+        rotation: 0,
+      })
+    }
+  }
+  return { pageW, pageH, cardW, cardH, rows, cols, slots, cardsPerPage: rows * cols, rotateCards: false }
+}
+
+/**
+ * Draw the 36 A3+ machine registration marks (2 A + 16 B + 4 C + 14 D)
+ * on the current jsPDF page, exactly as in the reference PDF. Identical on
+ * front and back (never mirrored). Call outside any adjustment transform.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function drawA3PlusMachineMarks(pdf: any, pageW: number, pageH: number): void {
+  const landscape = pageW > pageH
+  const line = (x1: number, y1: number, x2: number, y2: number) => {
+    if (landscape) pdf.line(y1, A3P.sheetW - x1, y2, A3P.sheetW - x2)
+    else pdf.line(x1, y1, x2, y2)
+  }
+  pdf.setDrawColor(0, 0, 0, 1) // CMYK 0/0/0/100
+  pdf.setLineCap('butt')
+  pdf.setLineJoin('miter')
+
+  pdf.setLineWidth(A3P.thickMm)
+  // A — external vertical lines
+  for (const x of A3P.outerV.xs) line(x, A3P.outerV.y1, x, A3P.outerV.y2)
+  // B — external row ticks
+  for (let i = 0; i < A3P.outerH.count; i++) {
+    const y = A3P.outerH.y0 + A3P.outerH.pitch * i
+    line(A3P.outerH.left[0], y, A3P.outerH.left[1], y)
+    line(A3P.outerH.right[0], y, A3P.outerH.right[1], y)
+  }
+  // D — internal intersection marks
+  for (let i = 0; i < A3P.innerH.count; i++) {
+    const y = A3P.innerH.y0 + A3P.innerH.pitch * i
+    for (const [x1, x2] of A3P.innerH.segs) line(x1, y, x2, y)
+  }
+  // C — internal vertical gutter marks (thinner stroke)
+  pdf.setLineWidth(A3P.thinMm)
+  for (const s of A3P.innerV) line(s.x, s.y1, s.x, s.y2)
+
+  pdf.setDrawColor(0, 0, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Client Mode — finished-card proof appearance (rounded corners, bleed hidden,
+// soft edge shadow). Purely an overlay: card content, size and placement are
+// never changed. Cards are queued while a page is drawn and the overlay is
+// applied once per page (so neighbouring cards can't paint over shadows).
+// PDF backgrounds (vector mode) are composited beneath the jsPDF layer, so the
+// white edge mask covers them too.
+// ---------------------------------------------------------------------------
+
+const CM_FINISHED_LONG = 86 // finished (cut) card long side, mm
+const CM_FINISHED_SHORT = 54 // finished (cut) card short side, mm
+const CM_CORNER_RADIUS = 3.18 // ISO/IEC 7810 ID-1 corner radius, mm
+const CM_K = 0.5522847498 // quarter-circle Bézier constant
+
+let _clientModeQueue: Array<[number, number, number, number]> = []
+
+/** Queue a drawn card rectangle for the Client Mode overlay (no-op unless enabled). */
+export function queueClientModeCard(config: PrintConfig, x: number, y: number, w: number, h: number): void {
+  if (config.clientMode) _clientModeQueue.push([x, y, w, h])
+}
+
+/** Apply the Client Mode overlay to all cards queued on the current page. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function flushClientModeCards(pdf: any, config: PrintConfig): void {
+  const rects = _clientModeQueue
+  _clientModeQueue = []
+  if (!config.clientMode || rects.length === 0) return
+
+  const trims = rects.map(([x, y, w, h]) => {
+    // Hide bleed only when the artwork is larger than a finished card
+    const long = Math.max(w, h)
+    const short = Math.min(w, h)
+    const bleed = Math.min(3, Math.max(0, Math.min((long - CM_FINISHED_LONG) / 2, (short - CM_FINISHED_SHORT) / 2)))
+    const tx = x + bleed, ty = y + bleed, tw = w - 2 * bleed, th = h - 2 * bleed
+    const r = Math.min(CM_CORNER_RADIUS, tw / 4, th / 4)
+    return { x, y, w, h, bleed, tx, ty, tw, th, r }
+  })
+
+  pdf.setFillColor(255, 255, 255)
+
+  // 1. White mask: bleed strips + the four corner areas outside the rounded edge
+  for (const t of trims) {
+    if (t.bleed > 0) {
+      // 0.05 mm outward overlap hides viewer anti-aliasing seams at the artwork edge
+      const e = 0.05
+      pdf.rect(t.x - e, t.y - e, t.w + 2 * e, t.bleed + e, 'F')
+      pdf.rect(t.x - e, t.ty + t.th, t.w + 2 * e, t.bleed + e, 'F')
+      pdf.rect(t.x - e, t.ty, t.bleed + e, t.th, 'F')
+      pdf.rect(t.tx + t.tw, t.ty, t.bleed + e, t.th, 'F')
+    }
+    const { tx, ty, tw, th, r } = t
+    const k = r * CM_K
+    pdf.lines([[r, 0], [-k, 0, -r, r - k, -r, r]], tx, ty, [1, 1], 'F', true)
+    pdf.lines([[-r, 0], [k, 0, r, r - k, r, r]], tx + tw, ty, [1, 1], 'F', true)
+    pdf.lines([[r, 0], [-k, 0, -r, -(r - k), -r, -r]], tx, ty + th, [1, 1], 'F', true)
+    pdf.lines([[-r, 0], [k, 0, r, -(r - k), r, -r]], tx + tw, ty + th, [1, 1], 'F', true)
+  }
+
+  // 2. Soft edge shadow — only where it stays clear of every other card
+  const SH_OFF_X = 0.15, SH_OFF_Y = 0.25, SH_LW = 0.3
+  const layers: Array<[number, number]> = [[1.0, 242], [0.75, 228], [0.45, 205]] // [expand mm, grey]
+  const reach = 1.0 + SH_LW / 2 + SH_OFF_Y // 1.4 mm — fits inside a 1.5 mm bleed band
+  pdf.setLineWidth(SH_LW)
+  for (let i = 0; i < trims.length; i++) {
+    const t = trims[i]
+    const ex0 = t.tx - reach, ey0 = t.ty - reach, ex1 = t.tx + t.tw + reach, ey1 = t.ty + t.th + reach
+    const blocked = trims.some((o, j) => j !== i &&
+      ex0 < o.x + o.w - 1e-6 && ex1 > o.x + 1e-6 && ey0 < o.y + o.h - 1e-6 && ey1 > o.y + 1e-6)
+    if (blocked) continue
+    for (const [d, g] of layers) {
+      pdf.setDrawColor(g, g, g)
+      pdf.roundedRect(t.tx - d + SH_OFF_X, t.ty - d + SH_OFF_Y, t.tw + 2 * d, t.th + 2 * d, t.r + d, t.r + d, 'S')
+    }
+  }
+  pdf.setDrawColor(0, 0, 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -480,6 +691,8 @@ export async function generatePDF(
         // Skip if image fails
       }
 
+      queueClientModeCard(config, drawX, drawY, slot.w, slot.h)
+
       // Watermark overlay (admin opt-in)
       if (addWatermark) {
         drawVectorWatermark(pdf as any, drawX, drawY, slot.w, slot.h)
@@ -530,6 +743,8 @@ export async function generatePDF(
             pdf.addImage(backImg, 'PNG', backX, backY, slot.w, slot.h)
           } catch { /* skip */ }
 
+          queueClientModeCard(config, backX, backY, slot.w, slot.h)
+
           // Watermark overlay on back card (admin opt-in)
           if (addWatermark) {
             drawVectorWatermark(pdf as any, backX, backY, slot.w, slot.h)
@@ -552,10 +767,16 @@ export async function generatePDF(
       }
     }
 
+    // Client Mode overlay (inside any adjustment transform, so it tracks the cards)
+    flushClientModeCards(pdf, config)
+
     // Restore graphics state if we applied adjustments
     if (hasAdj && adj.rotation !== 0) {
       ; (pdf as any).restoreGraphicsState()
     }
+
+    // A3+ machine registration marks (A3+ only; drawn above artwork, outside adjustments)
+    if (config.paperSize === 'a3plus') drawA3PlusMachineMarks(pdf, layout.pageW, layout.pageH)
 
     // Yield to main thread
     await new Promise((r) => setTimeout(r, 0))

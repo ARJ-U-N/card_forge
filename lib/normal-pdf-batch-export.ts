@@ -39,6 +39,9 @@ import {
   calculateLayout,
   distributeCards,
   getJsPDFFormat,
+  drawA3PlusMachineMarks,
+  queueClientModeCard,
+  flushClientModeCards,
   type PrintConfig,
   type PrintPage,
   type PageLayout,
@@ -204,7 +207,7 @@ export function shouldUseNormalBatchedExport(
   cardOrientation: 'horizontal' | 'vertical' = 'horizontal',
   customCardMm?: { w: number; h: number },
 ): boolean {
-  if (config.paperSize !== 'a4' && config.paperSize !== 'a3' && config.paperSize !== '12x19') return false
+  if (config.paperSize !== 'a4' && config.paperSize !== 'a3' && config.paperSize !== '12x19' && config.paperSize !== 'a3plus') return false
   if (cardCount <= 0) return false
 
   const layout = calculateLayout(config, cardOrientation, customCardMm)
@@ -280,6 +283,8 @@ async function renderSheetPages(
         // Skip if image fails
       }
 
+      queueClientModeCard(config, drawX, drawY, slot.w, slot.h)
+
       // Watermark overlay
       if (addWatermark) {
         drawVectorWatermark(pdf, drawX, drawY, slot.w, slot.h)
@@ -322,6 +327,7 @@ async function renderSheetPages(
             pdf.addImage(backImg, 'PNG', backX, backY, slot.w, slot.h)
           } catch { /* skip */ }
 
+          queueClientModeCard(config, backX, backY, slot.w, slot.h)
           if (addWatermark) {
             drawVectorWatermark(pdf, backX, backY, slot.w, slot.h)
           }
@@ -342,10 +348,16 @@ async function renderSheetPages(
       }
     }
 
+    // Client Mode overlay (inside any adjustment transform)
+    flushClientModeCards(pdf, config)
+
     // Restore graphics state if we applied rotation adjustment
     if (hasAdj && adj.rotation !== 0) {
       pdf.restoreGraphicsState()
     }
+
+    // A3+ machine registration marks (A3+ only)
+    if (config.paperSize === 'a3plus') drawA3PlusMachineMarks(pdf, layout.pageW, layout.pageH)
 
     // Yield to main thread
     await new Promise((r) => setTimeout(r, 0))
