@@ -26,6 +26,7 @@ import {
   type PageLayout,
   type PrintPage,
   type LayoutMode,
+  getJsPDFFormat,
 } from '@/lib/print-layout'
 import type { RenderedCard } from '@/lib/card-renderer'
 import {
@@ -1461,13 +1462,17 @@ function distributeCardsForVector(
       pages.push({ pageNumber: pages.length + 1, side: 'back', cards: backCards })
     }
   } else {
-    // side-by-side
-    const pairsPerPage = Math.max(1, Math.floor(cardsPerPage / 2))
-    for (let i = 0; i < memberCount; i += pairsPerPage) {
-      const count = Math.min(pairsPerPage, memberCount - i)
+    // side-by-side: fronts in top rows, backs directly below in paired rows
+    const rowPairs = Math.max(1, Math.floor(layout.rows / 2))
+    const studentsPerPage = Math.max(1, layout.cols * rowPairs)
+    for (let i = 0; i < memberCount; i += studentsPerPage) {
+      const count = Math.min(studentsPerPage, memberCount - i)
       const cards: VectorPrintPage['cards'] = []
       for (let j = 0; j < count; j++) {
-        cards.push({ slot: slots[j * 2] ?? slots[0], memberIndex: i + j })
+        const pairRow = Math.floor(j / layout.cols)
+        const col = j % layout.cols
+        const slotIndex = pairRow * 2 * layout.cols + col
+        cards.push({ slot: slots[slotIndex] ?? slots[0], memberIndex: i + j })
       }
       pages.push({ pageNumber: pages.length + 1, side: 'front', cards })
     }
@@ -1657,7 +1662,7 @@ export async function createVectorPDF(
   const pdf = new jsPDF({
     orientation: pdfOrientation === 'landscape' ? 'landscape' : 'portrait',
     unit: 'mm',
-    format: config.paperSize === 'a3' ? 'a3' : config.paperSize === 'a4' ? 'a4' : config.paperSize === 'letter' ? 'letter' : 'legal',
+    format: getJsPDFFormat(config.paperSize),
   })
 
   // Register page-level /Rotate for rotated-90 mode
@@ -1915,7 +1920,10 @@ export async function renderSheetToExistingPDF(
     for (let j = 0; j < sheetMembers.length; j++) {
       const member = sheetMembers[j]
       if (!member) continue
-      const slot = slots[j * 2] ?? slots[0]
+      const pairRow = Math.floor(j / layout.cols)
+      const col = j % layout.cols
+      const slotIndex = pairRow * 2 * layout.cols + col
+      const slot = slots[slotIndex] ?? slots[0]
       if (!slot) continue
 
       const drawX = slot.x + adj.offsetX
@@ -1927,12 +1935,12 @@ export async function renderSheetToExistingPDF(
       if (config.cardBorders) drawCardBorder(pdf, drawX, drawY, slot.w, slot.h)
       if (config.cropMarks) drawCropMarks(pdf, drawX, drawY, slot.w, slot.h)
 
-      // Back card (side-by-side)
+      // Back card (side-by-side — below front, proof-sheet layout)
       const backAdj = effectiveConfig.backAdjustment
-      const backX = slot.x + slot.w + config.gutterH + backAdj.offsetX
-      const backY = slot.y + backAdj.offsetY
+      const backX = slot.x + backAdj.offsetX
+      const backY = slot.y + slot.h + config.gutterV + backAdj.offsetY
 
-      if (backX + slot.w <= layout.pageW - config.margins.right) {
+      if (backY + slot.h <= layout.pageH - config.margins.bottom) {
         await renderCardVectorAtSlot(pdf, backDoc, cardConfig, member, backX, backY, slot.w, slot.h, false)
         if (isPortal) drawVectorWatermark(pdf, backX, backY, slot.w, slot.h)
         if (config.cardBorders) drawCardBorder(pdf, backX, backY, slot.w, slot.h)
@@ -2092,7 +2100,7 @@ export async function generateVectorPDF(input: VectorPDFInput): Promise<Blob> {
   const pdf = new jsPDF({
     orientation: pdfOrientation === 'landscape' ? 'landscape' : 'portrait',
     unit: 'mm',
-    format: config.paperSize === 'a3' ? 'a3' : config.paperSize === 'a4' ? 'a4' : config.paperSize === 'letter' ? 'letter' : 'legal',
+    format: getJsPDFFormat(config.paperSize),
   })
 
   // ── Register page-level /Rotate for rotated-90 mode ───────────────────
@@ -2213,17 +2221,17 @@ export async function generateVectorPDF(input: VectorPDFInput): Promise<Blob> {
       }
     }
 
-    // Side-by-side mode: draw back cards next to fronts
+    // Side-by-side mode: draw back cards below fronts (proof-sheet layout)
     if (config.printMode === 'side-by-side') {
       for (const { slot, memberIndex } of page.cards) {
         const member = members[memberIndex]
         if (!member) continue
 
         const backAdj = config.backAdjustment
-        const backX = slot.x + slot.w + config.gutterH + backAdj.offsetX
-        const backY = slot.y + backAdj.offsetY
+        const backX = slot.x + backAdj.offsetX
+        const backY = slot.y + slot.h + config.gutterV + backAdj.offsetY
 
-        if (backX + slot.w <= layout.pageW - config.margins.right) {
+        if (backY + slot.h <= layout.pageH - config.margins.bottom) {
           await renderCardVectorAtSlot(
             pdf as any,
             backDoc,

@@ -38,6 +38,7 @@ import type { RenderedCard } from '@/lib/card-renderer'
 import {
   calculateLayout,
   distributeCards,
+  getJsPDFFormat,
   type PrintConfig,
   type PrintPage,
   type PageLayout,
@@ -203,11 +204,11 @@ export function shouldUseNormalBatchedExport(
   cardOrientation: 'horizontal' | 'vertical' = 'horizontal',
   customCardMm?: { w: number; h: number },
 ): boolean {
-  if (config.paperSize !== 'a4' && config.paperSize !== 'a3') return false
+  if (config.paperSize !== 'a4' && config.paperSize !== 'a3' && config.paperSize !== '12x19') return false
   if (cardCount <= 0) return false
 
   const layout = calculateLayout(config, cardOrientation, customCardMm)
-  const sps = getStudentsPerSheet(layout.cardsPerPage, config.printMode)
+  const sps = getStudentsPerSheet(layout.cardsPerPage, config.printMode, layout.rows, layout.cols)
   const totalSheets = Math.ceil(cardCount / sps)
 
   return totalSheets > BATCH_THRESHOLD_SHEETS
@@ -306,13 +307,13 @@ async function renderSheetPages(
       }
     }
 
-    // Side-by-side mode: draw back cards next to fronts
+    // Side-by-side mode: draw back cards below fronts (proof-sheet layout)
     if (config.printMode === 'side-by-side') {
       for (const { slot, card } of page.cards) {
         const backAdj = config.backAdjustment
-        const backX = slot.x + slot.w + config.gutterH + backAdj.offsetX
-        const backY = slot.y + backAdj.offsetY
-        if (backX + slot.w <= layout.pageW - config.margins.right) {
+        const backX = slot.x + backAdj.offsetX
+        const backY = slot.y + slot.h + config.gutterV + backAdj.offsetY
+        if (backY + slot.h <= layout.pageH - config.margins.bottom) {
           let backImg = card.backDataUrl
           if (layout.rotateCards) {
             backImg = rotatedImageCache.get(backImg) ?? backImg
@@ -373,7 +374,7 @@ export async function batchedNormalPDFExport(
 
   // ── Layout from existing Print Layout configuration ────────────────
   const layout = calculateLayout(config, cardOrientation, customCardMm)
-  const studentsPerSheet = getStudentsPerSheet(layout.cardsPerPage, config.printMode)
+  const studentsPerSheet = getStudentsPerSheet(layout.cardsPerPage, config.printMode, layout.rows, layout.cols)
   const pagesPerSheet = getPagesPerSheet(config.printMode)
   const totalSheets = Math.ceil(cards.length / studentsPerSheet)
   const totalCards = cards.length
@@ -473,7 +474,7 @@ export async function batchedNormalPDFExport(
       pdf = new jsPDF({
         orientation: effectivePdfOrientation === 'landscape' ? 'landscape' : 'portrait',
         unit: 'mm',
-        format: config.paperSize === 'a4' ? 'a4' : config.paperSize === 'letter' ? 'letter' : config.paperSize === 'legal' ? 'legal' : 'a3',
+        format: getJsPDFFormat(config.paperSize),
       })
 
       // ── Set up page-level /Rotate for duplex rotate-page-180 ──────

@@ -60,6 +60,7 @@ import type { MatchResult, PhotoMatch } from '@/lib/local-photos/local-photo-mat
 import {
   matchPhotosToMembers,
   matchPhotosByRowNumber,
+  matchPhotosByColumnValue,
   matchLegacyByDriveMetadata,
   extractDriveFileId,
 } from '@/lib/local-photos/local-photo-matcher'
@@ -591,6 +592,68 @@ export function LocalFolderDialog({
   )
 
   // -----------------------------------------------------------------------
+  // Action: Scan & Match by Column Value
+  // -----------------------------------------------------------------------
+
+  const handleScanByColumnValue = useCallback(
+    async (col: string) => {
+      const state = columnStates[col]
+      if (!state?.mapping?.directoryHandle || state.status !== 'available') {
+        toast.error('Folder is not accessible. Reconnect or remap first.')
+        return
+      }
+      if (members.length === 0) {
+        toast.error('No members in this class to match against.')
+        return
+      }
+
+      setScanning(true)
+
+      try {
+        // Enumerate files
+        const enumResult = await enumerateImageFiles(
+          state.mapping.directoryHandle,
+        )
+
+        if (enumResult.imageCount === 0) {
+          toast.error('No image files found in the mapped folder.', {
+            description: `Folder "${state.mapping.directoryName}" contains no recognized image files.`,
+          })
+          setScanning(false)
+          return
+        }
+
+        // Run the column-value matcher
+        const result = matchPhotosByColumnValue(
+          enumResult.imageFileNames,
+          members,
+          col,
+          tableNameColumn,
+        )
+
+        setReviewState({
+          imageColumn: col,
+          nameColumnKey: tableNameColumn,
+          result,
+          dirHandle: state.mapping.directoryHandle,
+          previewUrls: {},
+        })
+        setView('review')
+      } catch (err) {
+        console.error('Scan & Match by Column Value failed:', err)
+        toast.error(
+          err instanceof Error
+            ? err.message
+            : 'Failed to match photos by column value.',
+        )
+      } finally {
+        setScanning(false)
+      }
+    },
+    [columnStates, members, tableNameColumn],
+  )
+
+  // -----------------------------------------------------------------------
   // Action: Clear existing assignments
   // -----------------------------------------------------------------------
 
@@ -864,6 +927,7 @@ export function LocalFolderDialog({
             onRemove={handleRemove}
             onScanAndMatch={handleScanAndMatch}
             onScanByNumbers={handleScanByNumbers}
+            onScanByColumnValue={handleScanByColumnValue}
             onClearAssignments={handleClearAssignments}
             onClose={() => handleOpenChange(false)}
           />
@@ -902,6 +966,7 @@ function ColumnsView({
   onRemove,
   onScanAndMatch,
   onScanByNumbers,
+  onScanByColumnValue,
   onClearAssignments,
   onClose,
 }: {
@@ -916,6 +981,7 @@ function ColumnsView({
   onRemove: (col: string) => void
   onScanAndMatch: (col: string) => void
   onScanByNumbers: (col: string) => void
+  onScanByColumnValue: (col: string) => void
   onClearAssignments: (col: string) => void
   onClose: () => void
 }) {
@@ -1080,6 +1146,15 @@ function ColumnsView({
                           >
                             <HashIcon data-icon="inline-start" />
                             Scan &amp; Match by Numbers
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => onScanByColumnValue(col)}
+                            disabled={state.loading}
+                          >
+                            <TypeIcon data-icon="inline-start" />
+                            Match by Column Value
                           </Button>
                           </>
                         )}
@@ -1438,6 +1513,16 @@ function MatchRow({
           <>
             <HashIcon className="size-3" />
             ID
+          </>
+        ) : match.method === 'row-number' ? (
+          <>
+            <HashIcon className="size-3" />
+            Row #
+          </>
+        ) : match.method === 'column-value' ? (
+          <>
+            <TypeIcon className="size-3" />
+            Column
           </>
         ) : (
           <>

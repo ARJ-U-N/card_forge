@@ -130,8 +130,12 @@ interface BatchManifest {
 // ---------------------------------------------------------------------------
 
 /** Number of students (members) that fill one physical sheet. */
-export function getStudentsPerSheet(cardsPerPage: number, printMode: string): number {
+export function getStudentsPerSheet(cardsPerPage: number, printMode: string, rows?: number, cols?: number): number {
   if (printMode === 'side-by-side') {
+    // Each student uses one column across two rows (front row + back row)
+    if (rows !== undefined && cols !== undefined) {
+      return Math.max(1, cols * Math.max(1, Math.floor(rows / 2)))
+    }
     return Math.max(1, Math.floor(cardsPerPage / 2))
   }
   // front-only, back-only, duplex all fit cardsPerPage students per sheet
@@ -172,11 +176,11 @@ export function shouldUseBatchedExport(
   cardOrientation: 'horizontal' | 'vertical' = 'horizontal',
   customCardMm?: { w: number; h: number },
 ): boolean {
-  if (config.paperSize !== 'a4' && config.paperSize !== 'a3') return false
+  if (config.paperSize !== 'a4' && config.paperSize !== 'a3' && config.paperSize !== '12x19') return false
   if (memberCount <= 0) return false
 
   const layout = calculateLayout(config, cardOrientation, customCardMm)
-  const sps = getStudentsPerSheet(layout.cardsPerPage, config.printMode)
+  const sps = getStudentsPerSheet(layout.cardsPerPage, config.printMode, layout.rows, layout.cols)
   const totalSheets = Math.ceil(memberCount / sps)
 
   return totalSheets > BATCH_THRESHOLD_SHEETS
@@ -263,7 +267,7 @@ export async function batchedVectorPDFExport(
     : config
 
   const layout = calculateLayout(effectiveConfig, cardConfig.orientation, customCardMm)
-  const studentsPerSheet = getStudentsPerSheet(layout.cardsPerPage, config.printMode)
+  const studentsPerSheet = getStudentsPerSheet(layout.cardsPerPage, config.printMode, layout.rows, layout.cols)
   const pagesPerSheet = getPagesPerSheet(config.printMode)
   const totalSheets = Math.ceil(members.length / studentsPerSheet)
   const totalCards = members.length

@@ -502,6 +502,7 @@ export function PrintLayoutDialog({ cards, cardOrientation, cardWidthMm, cardHei
                   <SelectContent>
                     <SelectItem value="a3">A3</SelectItem>
                     <SelectItem value="a4">A4</SelectItem>
+                    <SelectItem value="12x19">12×19 in (24-Up)</SelectItem>
                     <SelectItem value="letter">Letter</SelectItem>
                     <SelectItem value="legal">Legal</SelectItem>
                   </SelectContent>
@@ -932,7 +933,7 @@ export function PrintLayoutDialog({ cards, cardOrientation, cardWidthMm, cardHei
                         </>
                       )}
 
-                      {/* Side-by-side back */}
+                      {/* Side-by-side back (below front, proof-sheet layout) */}
                       {config.printMode === 'side-by-side' && (
                         <>
                           <img
@@ -940,8 +941,8 @@ export function PrintLayoutDialog({ cards, cardOrientation, cardWidthMm, cardHei
                             alt={`${card.memberName} back`}
                             className="absolute"
                             style={{
-                              left: (slot.x + slot.w + config.gutterH) * previewScale + config.backAdjustment.offsetX * previewScale,
-                              top: slot.y * previewScale + config.backAdjustment.offsetY * previewScale,
+                              left: slot.x * previewScale + config.backAdjustment.offsetX * previewScale,
+                              top: (slot.y + slot.h + config.gutterV) * previewScale + config.backAdjustment.offsetY * previewScale,
                               width: slot.w * previewScale,
                               height: slot.h * previewScale,
                               ...(layout.rotateCards ? {
@@ -955,8 +956,8 @@ export function PrintLayoutDialog({ cards, cardOrientation, cardWidthMm, cardHei
                           />
                           {config.cardBorders && (
                             <div className="absolute border border-gray-300" style={{
-                              left: (slot.x + slot.w + config.gutterH) * previewScale + config.backAdjustment.offsetX * previewScale,
-                              top: slot.y * previewScale + config.backAdjustment.offsetY * previewScale,
+                              left: slot.x * previewScale + config.backAdjustment.offsetX * previewScale,
+                              top: (slot.y + slot.h + config.gutterV) * previewScale + config.backAdjustment.offsetY * previewScale,
                               width: slot.w * previewScale,
                               height: slot.h * previewScale,
                             }} />

@@ -25,7 +25,7 @@ import type { Member } from '@/lib/models/types'
 // ---------------------------------------------------------------------------
 
 /** How a match was established. */
-export type MatchMethod = 'member-id' | 'name-match' | 'drive-filename' | 'row-number'
+export type MatchMethod = 'member-id' | 'name-match' | 'drive-filename' | 'row-number' | 'column-value'
 
 /** A confirmed one-to-one match between a filename and a member. */
 export interface PhotoMatch {
@@ -529,6 +529,155 @@ export function matchPhotosByRowNumber(
   for (const [num, fileList] of numberToFiles) {
     if (!matchedNumbers.has(num)) {
       unmatchedFiles.push(...fileList)
+    }
+  }
+
+  return {
+    matches,
+    ambiguous,
+    missingMembers,
+    unmatchedFiles,
+    duplicateFiles,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Column-value matching
+// ---------------------------------------------------------------------------
+
+/**
+ * Match local image filenames to member records by comparing the value in a
+ * selected photo column to the filename stem (without extension).
+ *
+ * The comparison is **case-insensitive** but preserves leading zeros and
+ * special characters. Only the stem of each local filename is compared —
+ * extensions are ignored.
+ *
+ * @param filenames       Array of image filenames from the local directory.
+ * @param members         Array of Member records for the class.
+ * @param photoColumnKey  The customFields key (or top-level field name) whose
+ *                        value should match the image filename stem.
+ * @param nameColumnKey   The customFields key for the name column (for
+ *                        display in the review UI).
+ */
+export function matchPhotosByColumnValue(
+  filenames: string[],
+  members: Member[],
+  photoColumnKey: string,
+  nameColumnKey: string | undefined,
+): MatchResult {
+  // --- Build a map of lowercased stem → original filenames ---
+  const stemToFiles = new Map<string, string[]>()
+  for (const filename of filenames) {
+    const stem = stripExtension(filename).toLowerCase()
+    if (!stem) continue
+    const existing = stemToFiles.get(stem)
+    if (existing) {
+      existing.push(filename)
+    } else {
+      stemToFiles.set(stem, [filename])
+    }
+  }
+
+  const matches: PhotoMatch[] = []
+  const ambiguous: AmbiguousMatch[] = []
+  const missingMembers: Array<{ memberId: string; memberName: string }> = []
+  const duplicateFiles: Array<{ memberId: string; filenames: string[] }> = []
+  const usedFiles = new Set<string>()
+
+  // Track members that map to the same column value (duplicate values)
+  const valueToMemberIds = new Map<string, string[]>()
+
+  for (const member of members) {
+    // Read the column value from customFields — this is where the
+    // imported text data lives (e.g. "1045", "STU001", "00125").
+    // Always read from customFields, never from top-level Member fields
+    // like profileImage/signature, because those hold uploaded image URLs,
+    // not the original text identifiers we need for filename matching.
+    const rawValue = member.customFields?.[photoColumnKey] ?? ''
+
+    const value = String(rawValue).trim()
+    if (!value) {
+      const name = nameColumnKey
+        ? member.customFields?.[nameColumnKey] ?? ''
+        : `${member.firstName} ${member.lastName}`.trim()
+      missingMembers.push({ memberId: member.id, memberName: name || '(unnamed)' })
+      continue
+    }
+
+    const lookupKey = value.toLowerCase()
+
+    // Track duplicate column values across members
+    const existingMembers = valueToMemberIds.get(lookupKey)
+    if (existingMembers) {
+      existingMembers.push(member.id)
+    } else {
+      valueToMemberIds.set(lookupKey, [member.id])
+    }
+  }
+
+  // Now resolve matches, handling duplicate column values
+  const processedValues = new Set<string>()
+
+  for (const member of members) {
+    const rawValue = member.customFields?.[photoColumnKey] ?? ''
+
+    const value = String(rawValue).trim()
+    if (!value) continue // Already handled as missing above
+
+    const lookupKey = value.toLowerCase()
+    const memberIds = valueToMemberIds.get(lookupKey)
+    const name = nameColumnKey
+      ? member.customFields?.[nameColumnKey] ?? ''
+      : `${member.firstName} ${member.lastName}`.trim()
+
+    // Look up local files matching this stem
+    const fileList = stemToFiles.get(lookupKey)
+
+    if (!fileList || fileList.length === 0) {
+      missingMembers.push({ memberId: member.id, memberName: name || '(unnamed)' })
+      continue
+    }
+
+    // Multiple members share the same column value → ambiguous
+    if (memberIds && memberIds.length > 1) {
+      if (!processedValues.has(lookupKey)) {
+        processedValues.add(lookupKey)
+        ambiguous.push({
+          filename: fileList[0],
+          candidateMemberIds: [...memberIds],
+          reason: 'duplicate-names',
+        })
+      }
+      continue
+    }
+
+    // Multiple files match the same stem (e.g. 1045.jpg + 1045.png) → ambiguous
+    if (fileList.length > 1) {
+      ambiguous.push({
+        filename: fileList.join(', '),
+        candidateMemberIds: [member.id],
+        reason: 'multiple-files-for-member',
+      })
+      duplicateFiles.push({ memberId: member.id, filenames: [...fileList] })
+      for (const f of fileList) usedFiles.add(f)
+      continue
+    }
+
+    // Single match
+    matches.push({
+      filename: fileList[0],
+      memberId: member.id,
+      method: 'column-value',
+    })
+    usedFiles.add(fileList[0])
+  }
+
+  // --- Unmatched files: local files not assigned to any member ---
+  const unmatchedFiles: string[] = []
+  for (const filename of filenames) {
+    if (!usedFiles.has(filename)) {
+      unmatchedFiles.push(filename)
     }
   }
 

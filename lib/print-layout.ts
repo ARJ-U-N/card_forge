@@ -9,7 +9,7 @@ import { drawVectorWatermark } from './vector-pdf-renderer'
 // Configuration types
 // ---------------------------------------------------------------------------
 
-export type PaperSize = 'a3' | 'a4' | 'letter' | 'legal'
+export type PaperSize = 'a3' | 'a4' | 'letter' | 'legal' | '12x19'
 export type PaperOrientation = 'portrait' | 'landscape'
 export type PrintMode = 'front-only' | 'back-only' | 'duplex' | 'side-by-side'
 export type LayoutMode = 'automatic' | 'custom' | 'rotated-90'
@@ -95,6 +95,7 @@ const PAPER_DIMS: Record<PaperSize, { w: number; h: number }> = {
   a4: { w: 210, h: 297 },
   letter: { w: 215.9, h: 279.4 },
   legal: { w: 215.9, h: 355.6 },
+  '12x19': { w: 304.8, h: 482.6 },
 }
 
 // CR-80 card (mm): 85.6 × 53.98 — used as defaults
@@ -288,17 +289,22 @@ export function distributeCards(
       })
     }
   } else {
-    // side-by-side: front and back next to each other
-    // Each card takes 2 slots horizontally
-    const pairsPerPage = Math.floor(cardsPerPage / 2)
-    const effectivePerPage = Math.max(1, pairsPerPage)
+    // side-by-side: fronts in top rows, backs directly below in paired rows
+    // Each student occupies one column across two rows (front row + back row)
+    const rowPairs = Math.max(1, Math.floor(layout.rows / 2))
+    const effectivePerPage = Math.max(1, layout.cols * rowPairs)
 
     for (let i = 0; i < cards.length; i += effectivePerPage) {
       const chunk = cards.slice(i, i + effectivePerPage)
       pages.push({
         pageNumber: pages.length + 1,
         side: 'front', // mixed
-        cards: chunk.map((card, idx) => ({ slot: slots[idx * 2] ?? slots[0], card })),
+        cards: chunk.map((card, idx) => {
+          const pairRow = Math.floor(idx / layout.cols)
+          const col = idx % layout.cols
+          const slotIndex = pairRow * 2 * layout.cols + col
+          return { slot: slots[slotIndex] ?? slots[0], card }
+        }),
       })
     }
   }
@@ -339,6 +345,23 @@ function rotateImageData90(dataUrl: string): Promise<string> {
 }
 
 // ---------------------------------------------------------------------------
+// jsPDF format helper — maps PaperSize to jsPDF format string or [w, h] array
+// ---------------------------------------------------------------------------
+
+/** Map a PaperSize to the jsPDF `format` option. Standard sizes use their
+ *  built-in name; custom sizes use an explicit [width, height] in mm. */
+export function getJsPDFFormat(paperSize: PaperSize): string | [number, number] {
+  switch (paperSize) {
+    case 'a3': return 'a3'
+    case 'a4': return 'a4'
+    case 'letter': return 'letter'
+    case 'legal': return 'legal'
+    case '12x19': return [304.8, 482.6]
+    default: return 'a4'
+  }
+}
+
+// ---------------------------------------------------------------------------
 // PDF Generation
 // ---------------------------------------------------------------------------
 
@@ -361,7 +384,7 @@ export async function generatePDF(
   const pdf = new jsPDF({
     orientation: effectivePdfOrientation === 'landscape' ? 'landscape' : 'portrait',
     unit: 'mm',
-    format: config.paperSize === 'a4' ? 'a4' : config.paperSize === 'letter' ? 'letter' : 'legal',
+    format: getJsPDFFormat(config.paperSize),
   })
 
   const totalPages = pages.length
@@ -492,13 +515,13 @@ export async function generatePDF(
       }
     }
 
-    // Side-by-side mode: draw back cards next to fronts
+    // Side-by-side mode: draw back cards below fronts (proof-sheet layout)
     if (config.printMode === 'side-by-side') {
       for (const { slot, card } of page.cards) {
         const backAdj = config.backAdjustment
-        const backX = slot.x + slot.w + config.gutterH + backAdj.offsetX
-        const backY = slot.y + backAdj.offsetY
-        if (backX + slot.w <= layout.pageW - config.margins.right) {
+        const backX = slot.x + backAdj.offsetX
+        const backY = slot.y + slot.h + config.gutterV + backAdj.offsetY
+        if (backY + slot.h <= layout.pageH - config.margins.bottom) {
           let backImg = card.backDataUrl
           if (layout.rotateCards) {
             backImg = rotatedImageCache.get(backImg) ?? backImg
