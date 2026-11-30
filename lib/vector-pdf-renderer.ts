@@ -388,13 +388,18 @@ async function getCode128Bars(
 // Font embedding helpers
 // ---------------------------------------------------------------------------
 
-/** Map of fontFamily name → ArrayBuffer (TTF data) already registered in jsPDF */
-const _registeredFonts = new Set<string>()
+/**
+ * Custom fonts registered per jsPDF instance. A module-level set was used
+ * before, which meant only the FIRST PDF (or first batch) got the font —
+ * every later jsPDF document skipped addFont and silently fell back.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const _registeredFonts = new WeakMap<any, Map<string, boolean>>()
 
 /**
  * Attempt to convert a data URL font to a format jsPDF can embed.
- * jsPDF supports TTF/OTF via addFileToVFS + addFont.
- * WOFF/WOFF2 require decompression and cannot be directly embedded.
+ * jsPDF supports TrueType (TTF / TrueType-flavoured OTF) via addFileToVFS + addFont.
+ * WOFF/WOFF2 and CFF-flavoured OTF cannot be embedded directly.
  */
 async function registerCustomFont(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -403,40 +408,42 @@ async function registerCustomFont(
   fontData: string,
 ): Promise<boolean> {
   if (!fontData || !fontFamily) return false
-  if (_registeredFonts.has(fontFamily)) return true
+  let perPdf = _registeredFonts.get(pdf)
+  if (!perPdf) { perPdf = new Map(); _registeredFonts.set(pdf, perPdf) }
+  const cached = perPdf.get(fontFamily)
+  if (cached !== undefined) return cached
 
+  let ok = false
   try {
-    // fontData is a data URL like "data:font/ttf;base64,..." or "data:application/x-font-ttf;base64,..."
-    const mimeMatch = fontData.match(/^data:([^;]+);base64,(.+)$/)
-    if (!mimeMatch) return false
-
-    const mime = mimeMatch[1].toLowerCase()
-    const base64 = mimeMatch[2]
-
-    // Check if format is supported for embedding
-    if (
-      mime.includes('woff2') ||
-      mime.includes('woff') && !mime.includes('opentype')
-    ) {
-      // WOFF/WOFF2 cannot be directly embedded in jsPDF
-      // They need decompression to TTF first, which is complex
-      // Report limitation — will fall back to closest standard font
-      console.warn(
-        `[VectorPDF] Font "${fontFamily}" is ${mime} format — cannot embed directly. Using closest standard font.`,
-      )
+    // Accept any data URL MIME (Windows often yields "" or application/octet-stream for .ttf)
+    const comma = fontData.indexOf(',')
+    if (!fontData.startsWith('data:') || comma < 0 || !fontData.slice(0, comma).includes(';base64')) {
+      perPdf.set(fontFamily, false)
       return false
     }
+    const base64 = fontData.slice(comma + 1)
 
-    // TTF and OTF can be embedded
-    const fileName = `${fontFamily.replace(/[^a-zA-Z0-9]/g, '_')}.ttf`
-    pdf.addFileToVFS(fileName, base64)
-    pdf.addFont(fileName, fontFamily, 'normal')
-    _registeredFonts.add(fontFamily)
-    return true
+    // Detect the real format from the file signature rather than the MIME type
+    const sig = base64.slice(0, 6)
+    if (sig.startsWith('d09GR') || sig.startsWith('d09GMg')) { // "wOFF" / "wOF2"
+      console.warn(`[VectorPDF] Font "${fontFamily}" is WOFF/WOFF2 — cannot embed in vector PDF. Please import the TTF version.`)
+    } else if (sig.startsWith('T1RUTw')) { // "OTTO" = CFF-based OpenType
+      console.warn(`[VectorPDF] Font "${fontFamily}" is CFF-based OTF — cannot embed in vector PDF. Please import the TTF version.`)
+    } else {
+      const fileName = `${fontFamily.replace(/[^a-zA-Z0-9]/g, '_')}.ttf`
+      pdf.addFileToVFS(fileName, base64)
+      // Register the same file for every style so bold/italic elements keep
+      // the custom typeface instead of falling back to Helvetica.
+      for (const style of ['normal', 'bold', 'italic', 'bolditalic']) {
+        pdf.addFont(fileName, fontFamily, style)
+      }
+      ok = true
+    }
   } catch (err) {
     console.warn(`[VectorPDF] Failed to register font "${fontFamily}":`, err)
-    return false
   }
+  perPdf.set(fontFamily, ok)
+  return ok
 }
 
 // ---------------------------------------------------------------------------

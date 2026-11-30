@@ -39,6 +39,17 @@ async function ensureCustomFont(el: CanvasElement): Promise<void> {
   }
 }
 
+/**
+ * Family string for ctx.font. Imported custom font names (e.g. "Custom-Poppins 700")
+ * must be quoted — an unquoted name with numeric/special tokens makes the whole
+ * ctx.font value invalid and the canvas silently keeps its default font.
+ */
+function canvasFontFamily(el: CanvasElement): string {
+  const family = (el.props.fontFamily as string) ?? 'Inter, sans-serif'
+  if (!el.props.customFontData) return family
+  return `"${family.replace(/"/g, '')}", sans-serif`
+}
+
 // ---------------------------------------------------------------------------
 // Polygon path helper — generates regular N-sided polygon path on canvas
 // ---------------------------------------------------------------------------
@@ -237,7 +248,7 @@ async function renderSide(
         const color = (el.props.color as string) ?? '#000'
         const textAlign = (el.props.textAlign as CanvasTextAlign) ?? 'left'
 
-        ctx.font = `${fontStyle} ${fontWeight} ${fontSize}px ${fontFamily}`
+        ctx.font = `${fontStyle} ${fontWeight} ${fontSize}px ${canvasFontFamily(el)}`
         ctx.fillStyle = color
         ctx.textAlign = textAlign
         ctx.textBaseline = 'top'
@@ -266,7 +277,7 @@ async function renderSide(
         const color = (el.props.color as string) ?? '#000'
         const textAlign = (el.props.textAlign as CanvasTextAlign) ?? 'left'
 
-        ctx.font = `${fontStyle} ${fontWeight} ${fontSize}px ${fontFamily}`
+        ctx.font = `${fontStyle} ${fontWeight} ${fontSize}px ${canvasFontFamily(el)}`
         ctx.fillStyle = color
         ctx.textAlign = textAlign
         ctx.textBaseline = 'top'
