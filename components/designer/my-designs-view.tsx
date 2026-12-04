@@ -46,7 +46,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { useAuth } from '@/components/providers/auth-provider'
 import { usePortal } from '@/components/providers/portal-provider'
-import { subscribeDesigns, deleteDesign } from '@/lib/firebase/design-repository'
+import { subscribeDesignSummaries, deleteDesign } from '@/lib/firebase/design-repository'
 import type { Design } from '@/lib/models/types'
 
 export function MyDesignsView() {
@@ -63,7 +63,7 @@ export function MyDesignsView() {
   useEffect(() => {
     if (!workspaceId) return
     setLoading(true)
-    const unsub = subscribeDesigns(
+    const unsub = subscribeDesignSummaries(
       workspaceId,
       (d) => {
         setDesigns(d)

@@ -1,4 +1,3 @@
-import * as XLSX from 'xlsx'
 import type { Member } from '@/lib/models/types'
 
 const COLUMNS = [
@@ -17,11 +16,12 @@ const COLUMNS = [
   { header: 'Room ID', key: 'roomId' },
 ] as const
 
-export function exportMembersToXlsx(members: Member[], filename = 'members') {
+export async function exportMembersToXlsx(members: Member[], filename = 'members') {
+  const XLSX = await import('xlsx')
   const data = members.map((m) => {
     const row: Record<string, string> = {}
     for (const col of COLUMNS) {
-      row[col.header] = (m as Record<string, unknown>)[col.key] as string ?? ''
+      row[col.header] = ((m as unknown as Record<string, unknown>)[col.key] as string) ?? ''
     }
     return row
   })
@@ -32,11 +32,12 @@ export function exportMembersToXlsx(members: Member[], filename = 'members') {
   XLSX.writeFile(wb, `${filename}.xlsx`)
 }
 
-export function exportMembersToCsv(members: Member[], filename = 'members') {
+export async function exportMembersToCsv(members: Member[], filename = 'members') {
+  const XLSX = await import('xlsx')
   const data = members.map((m) => {
     const row: Record<string, string> = {}
     for (const col of COLUMNS) {
-      row[col.header] = (m as Record<string, unknown>)[col.key] as string ?? ''
+      row[col.header] = ((m as unknown as Record<string, unknown>)[col.key] as string) ?? ''
     }
     return row
   })
@@ -56,12 +57,13 @@ export function exportMembersToCsv(members: Member[], filename = 'members') {
  * Export members using the folder's dynamic table columns and customFields.
  * Preserves exact heading names and column order from the folder.
  */
-export function exportFolderDataToXlsx(
+export async function exportFolderDataToXlsx(
   members: Member[],
   tableColumns: string[],
   filename = 'members',
 ) {
   if (tableColumns.length === 0 || members.length === 0) return
+  const XLSX = await import('xlsx')
 
   const data = members.map((m) => {
     const row: Record<string, string> = {}

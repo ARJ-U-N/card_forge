@@ -16,8 +16,8 @@ import {
 import { useAuth } from '@/components/providers/auth-provider'
 import { usePortal } from '@/components/providers/portal-provider'
 import { subscribeFolders } from '@/lib/firebase/folder-repository'
-import { subscribeAllMembers } from '@/lib/firebase/member-repository'
-import type { Folder, Member } from '@/lib/models/types'
+import { subscribeMemberCounts, type WorkspaceMemberCounts } from '@/lib/firebase/member-repository'
+import type { Folder } from '@/lib/models/types'
 import { FolderCard } from './folder-card'
 import { CreateFolderDialog } from './create-folder-dialog'
 
@@ -27,7 +27,7 @@ export function DataUploadView() {
   const workspaceId = user?.workspaceId ?? ''
 
   const [folders, setFolders] = useState<Folder[]>([])
-  const [allMembers, setAllMembers] = useState<Member[]>([])
+  const [memberCounts, setMemberCounts] = useState<WorkspaceMemberCounts>({ counts: {}, total: 0 })
   const [search, setSearch] = useState('')
   const [createOpen, setCreateOpen] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -47,10 +47,10 @@ export function DataUploadView() {
     return unsub
   }, [workspaceId])
 
-  // Subscribe to all members for counts
+  // Subscribe to lightweight per-folder member counts (0 member pack downloads!)
   useEffect(() => {
     if (!workspaceId) return
-    const unsub = subscribeAllMembers(workspaceId, setAllMembers)
+    const unsub = subscribeMemberCounts(workspaceId, setMemberCounts)
     return unsub
   }, [workspaceId])
 
@@ -71,12 +71,22 @@ export function DataUploadView() {
     return rootFolders.filter((f) => f.name.toLowerCase().includes(q))
   }, [rootFolders, search])
 
-  // Count helpers
-  const getMemberCount = (folderId: string) =>
-    allMembers.filter((m) => m.folderId === folderId).length
-  const getSubfolderCount = (folderId: string) =>
-    folders.filter((f) => f.parentFolderId === folderId).length
-  const totalMembers = allMembers.length
+  // O(1) count helpers from lightweight metadata endpoint
+  const subfolderCountMap = useMemo(() => {
+    const map: Record<string, number> = {}
+    for (const f of folders) {
+      if (f.parentFolderId) {
+        map[f.parentFolderId] = (map[f.parentFolderId] ?? 0) + 1
+      }
+    }
+    return map
+  }, [folders])
+  const getMemberCount = (folderId: string) => memberCounts.counts[folderId] ?? 0
+  const getSubfolderCount = (folderId: string) => subfolderCountMap[folderId] ?? 0
+  const totalMembers =
+    isPortalUser && portalFolderId
+      ? (memberCounts.counts[portalFolderId] ?? 0)
+      : memberCounts.total
 
   return (
     <>

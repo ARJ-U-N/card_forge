@@ -630,6 +630,7 @@ export function FolderDetailView({ folderId }: Props) {
           }}
           workspaceId={workspaceId}
           memberIds={deleteIds}
+          folderId={folderId}
           onDeleted={() => {
             setSelectedIds((prev) => {
               const next = new Set(prev)
@@ -651,6 +652,7 @@ export function FolderDetailView({ folderId }: Props) {
           memberIds={moveIds}
           folders={allFolders.filter((f) => f.parentFolderId === null)}
           subfolders={allFolders.filter((f) => f.parentFolderId !== null)}
+          sourceFolderId={folderId}
           onMoved={() => {
             setSelectedIds(new Set())
             setMoveIds([])

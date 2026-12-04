@@ -90,5 +90,46 @@ export function subscribeDesigns(
     },
     onChange,
     onError,
+    `designs:${workspaceId}`,
+  )
+}
+
+/**
+ * Subscribe to lightweight design summaries (no `elements` or base64 assets).
+ * Ideal for pickers, search, and design gallery cards.
+ */
+export function subscribeDesignSummaries(
+  workspaceId: string,
+  onChange: (designs: Design[]) => void,
+  onError?: (error: Error) => void,
+): Unsubscribe {
+  return createDataSubscription(
+    [`designs:${workspaceId}`],
+    async () => {
+      const res = await dataApiGet<{ designs: Design[] }>('designs', {
+        workspaceId,
+        summary: '1',
+      })
+      return res.designs
+    },
+    onChange,
+    onError,
+    `design-summaries:${workspaceId}`,
+  )
+}
+
+/** Subscribe to a single full Design document on demand. */
+export function subscribeDesign(
+  workspaceId: string,
+  designId: string,
+  onChange: (design: Design | null) => void,
+  onError?: (error: Error) => void,
+): Unsubscribe {
+  return createDataSubscription(
+    [`designs:${workspaceId}`],
+    () => getDesign(workspaceId, designId),
+    onChange,
+    onError,
+    `design:${workspaceId}:${designId}`,
   )
 }

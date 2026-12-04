@@ -22,6 +22,7 @@ interface Props {
   onOpenChange: (open: boolean) => void
   workspaceId: string
   memberIds: string[]
+  folderId?: string
   onDeleted?: () => void
 }
 
@@ -30,6 +31,7 @@ export function DeleteMemberDialog({
   onOpenChange,
   workspaceId,
   memberIds,
+  folderId,
   onDeleted,
 }: Props) {
   const [deleting, setDeleting] = useState(false)
@@ -38,7 +40,7 @@ export function DeleteMemberDialog({
   const handleDelete = async () => {
     setDeleting(true)
     try {
-      await deleteMembers(workspaceId, memberIds)
+      await deleteMembers(workspaceId, memberIds, folderId)
       toast.success(
         `${count} member${count !== 1 ? 's' : ''} deleted`,
       )

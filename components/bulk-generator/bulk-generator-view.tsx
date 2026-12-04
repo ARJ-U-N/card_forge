@@ -42,7 +42,7 @@ import { useAuth } from '@/components/providers/auth-provider'
 import { usePortal } from '@/components/providers/portal-provider'
 import { subscribeFolders } from '@/lib/firebase/folder-repository'
 import { subscribeMembers } from '@/lib/firebase/member-repository'
-import { subscribeDesigns } from '@/lib/firebase/design-repository'
+import { subscribeDesignSummaries, subscribeDesign } from '@/lib/firebase/design-repository'
 import {
   renderCardsForMembers,
   summarizeBatch,
@@ -84,6 +84,7 @@ export function BulkGeneratorView() {
   )
   const [selectedSubfolderId, setSelectedSubfolderId] = useState<string>('')
   const [selectedDesignId, setSelectedDesignId] = useState<string>('')
+  const [selectedDesign, setSelectedDesign] = useState<Design | null>(null)
 
   // Search & pagination
   const [search, setSearch] = useState('')
@@ -119,13 +120,37 @@ export function BulkGeneratorView() {
           setLoadingData(false)
         },
       ),
-      subscribeDesigns(workspaceId, (d) => {
+      subscribeDesignSummaries(workspaceId, (d) => {
         setDesigns(d)
         setSelectedDesignId((prev) => prev || (d.length > 0 ? d[0].id : ''))
       }),
     ]
     return () => unsubs.forEach((u) => u())
   }, [workspaceId])
+
+  // Load ONLY the single selected design's full document on demand
+  useEffect(() => {
+    if (!workspaceId || !selectedDesignId) {
+      setSelectedDesign(null)
+      return
+    }
+    let cancelled = false
+    setSelectedDesign(null)
+    const unsub = subscribeDesign(
+      workspaceId,
+      selectedDesignId,
+      (full) => {
+        if (!cancelled) setSelectedDesign(full)
+      },
+      () => {
+        if (!cancelled) setSelectedDesign(null)
+      },
+    )
+    return () => {
+      cancelled = true
+      unsub()
+    }
+  }, [workspaceId, selectedDesignId])
 
   // Ensure portal users have their assigned school preselected once auth hydrates
   useEffect(() => {
@@ -276,8 +301,6 @@ export function BulkGeneratorView() {
 
   const deselectAll = () => setSelectedIds(new Set())
 
-  // ── Get selected design ───────────────────────────────────────────────
-  const selectedDesign = designs.find((d) => d.id === selectedDesignId) ?? null
   // Portal users see only their folder; admins see all
   const rootFolders = useMemo(() => {
     const roots = folders.filter((f) => !f.parentFolderId)
@@ -455,8 +478,8 @@ export function BulkGeneratorView() {
   }
   const handleRegenerate = () => {
     if (cards.length > 0) {
-      const memberIds = cards.map((c) => c.memberId)
-      const membersToRegen = members.filter((m) => memberIds.includes(m.id))
+      const memberIdSet = new Set(cards.map((c) => c.memberId))
+      const membersToRegen = members.filter((m) => memberIdSet.has(m.id))
       generate(membersToRegen)
     }
   }
@@ -480,8 +503,16 @@ export function BulkGeneratorView() {
     toast.success(`Downloading ${selected.length * 2} images…`)
   }
 
-  // ── Find card for a member ────────────────────────────────────────────
-  const getCard = (memberId: string) => cards.find((c) => c.memberId === memberId)
+  // ── O(1) card lookup & memoized generated member subset ───────────────
+  const cardsByMemberId = useMemo(
+    () => new Map(cards.map((c) => [c.memberId, c])),
+    [cards],
+  )
+  const generatedMembers = useMemo(() => {
+    if (cards.length === 0) return []
+    return filtered.filter((m) => cardsByMemberId.has(m.id))
+  }, [filtered, cards.length, cardsByMemberId])
+  const getCard = (memberId: string) => cardsByMemberId.get(memberId)
 
   return (
     <>
@@ -600,11 +631,7 @@ export function BulkGeneratorView() {
               Regenerate
             </Button>
           )}
-          {cards.length > 0 && selectedDesign && (() => {
-            // Only pass members that have generated cards (for vector PDF)
-            const generatedMemberIds = new Set(cards.map(c => c.memberId))
-            const generatedMembers = filtered.filter(m => generatedMemberIds.has(m.id))
-            return (
+          {cards.length > 0 && selectedDesign && (
             <PrintLayoutDialog
               cards={cards}
               cardOrientation={selectedDesign.cardConfiguration.orientation}
@@ -620,8 +647,7 @@ export function BulkGeneratorView() {
                 </Button>
               }
             />
-            )
-          })()}
+          )}
           <Button variant="outline" size="sm" onClick={handleExportSelected} disabled={selectedIds.size === 0 || generating}>
             <DownloadIcon data-icon="inline-start" />
             Export Selected ({selectedIds.size})

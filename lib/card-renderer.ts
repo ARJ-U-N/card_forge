@@ -589,14 +589,20 @@ const _imageCache = new Map<string, HTMLImageElement | null>()
 const MAX_CACHE = 200
 
 function getCachedImage(src: string): HTMLImageElement | null | undefined {
-  return _imageCache.get(src)
+  if (!_imageCache.has(src)) return undefined
+  const val = _imageCache.get(src)
+  // True LRU: refresh recency so shared design assets (backgrounds, logos, signatures) stay cached
+  _imageCache.delete(src)
+  _imageCache.set(src, val ?? null)
+  return val
 }
 
 function setCachedImage(src: string, img: HTMLImageElement | null) {
-  if (_imageCache.size >= MAX_CACHE) {
-    // Evict oldest entry
+  if (_imageCache.has(src)) {
+    _imageCache.delete(src)
+  } else if (_imageCache.size >= MAX_CACHE) {
     const first = _imageCache.keys().next().value
-    if (first) _imageCache.delete(first)
+    if (first !== undefined) _imageCache.delete(first)
   }
   _imageCache.set(src, img)
 }
@@ -657,17 +663,36 @@ export interface RenderedCard {
   error?: string
 }
 
-/** Generate a thumbnail from a full-size canvas data URL */
-function generateThumbnail(dataUrl: string, maxHeight = 120): string {
+let _sharedThumbCanvas: HTMLCanvasElement | null = null
+
+/**
+ * Downscale a rendered card canvas synchronously into a compact JPEG thumbnail
+ * for grid display (eliminates 2 wasted async Image decodes per card and keeps
+ * grid preview thumbnails ~5-8 KB while preserving full PNG `frontDataUrl`/`backDataUrl`
+ * for jsPDF and image downloads).
+ */
+function generateCanvasThumbnail(sourceCanvas: HTMLCanvasElement, maxHeight = 144): string {
   try {
-    // Create a smaller canvas for thumbnails
-    const img = new Image()
-    img.src = dataUrl
-    // We can't wait for async load here, so return the full URL
-    // The actual thumbnail is generated lazily on first display
-    return dataUrl
+    const srcW = sourceCanvas.width
+    const srcH = sourceCanvas.height
+    if (!srcW || !srcH) return ''
+    const scale = Math.min(1, maxHeight / srcH)
+    const dstW = Math.max(1, Math.round(srcW * scale))
+    const dstH = Math.max(1, Math.round(srcH * scale))
+    if (!_sharedThumbCanvas && typeof document !== 'undefined') {
+      _sharedThumbCanvas = document.createElement('canvas')
+    }
+    if (!_sharedThumbCanvas) return ''
+    _sharedThumbCanvas.width = dstW
+    _sharedThumbCanvas.height = dstH
+    const ctx = _sharedThumbCanvas.getContext('2d')
+    if (!ctx) return ''
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, dstW, dstH)
+    ctx.drawImage(sourceCanvas, 0, 0, dstW, dstH)
+    return _sharedThumbCanvas.toDataURL('image/jpeg', 0.82)
   } catch {
-    return dataUrl
+    return ''
   }
 }
 
@@ -689,14 +714,16 @@ async function renderWithRetry(
 
       const frontDataUrl = frontCanvas.toDataURL('image/png')
       const backDataUrl = backCanvas.toDataURL('image/png')
+      const frontThumbUrl = generateCanvasThumbnail(frontCanvas) || frontDataUrl
+      const backThumbUrl = generateCanvasThumbnail(backCanvas) || backDataUrl
 
       return {
         memberId: member.id,
         memberName: `${member.firstName} ${member.lastName}`.trim(),
         frontDataUrl,
         backDataUrl,
-        frontThumbUrl: generateThumbnail(frontDataUrl),
-        backThumbUrl: generateThumbnail(backDataUrl),
+        frontThumbUrl,
+        backThumbUrl,
       }
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err))
@@ -747,18 +774,23 @@ export async function renderCardsForMembers(
   isPortal = false,
 ): Promise<RenderedCard[]> {
   const results: RenderedCard[] = []
-  for (let i = 0; i < members.length; i++) {
-    // Check for cancellation
-    if (signal?.aborted) {
-      break
+  try {
+    for (let i = 0; i < members.length; i++) {
+      // Check for cancellation
+      if (signal?.aborted) {
+        break
+      }
+      const card = await renderWithRetry(members[i], config, frontDoc, backDoc, isPortal)
+      results.push(card)
+      onProgress?.(i + 1, members.length)
+      // Yield to main thread every 3 cards to avoid freezing
+      if (i % 3 === 0) await new Promise((r) => setTimeout(r, 0))
     }
-    const card = await renderWithRetry(members[i], config, frontDoc, backDoc, isPortal)
-    results.push(card)
-    onProgress?.(i + 1, members.length)
-    // Yield to main thread every 3 cards to avoid freezing
-    if (i % 3 === 0) await new Promise((r) => setTimeout(r, 0))
+    return results
+  } finally {
+    // Release decoded per-member HTMLImageElements once batch rendering finishes
+    clearImageCache()
   }
-  return results
 }
 
 /** Summarize batch results for reporting */

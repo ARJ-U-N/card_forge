@@ -18,9 +18,9 @@ import {
 import { Input } from '@/components/ui/input'
 import { useAuth } from '@/components/providers/auth-provider'
 import { subscribeFolders } from '@/lib/firebase/folder-repository'
-import { subscribeAllMembers } from '@/lib/firebase/member-repository'
-import { subscribeDesigns } from '@/lib/firebase/design-repository'
-import type { Design, Folder, Member } from '@/lib/models/types'
+import { searchMembers, type MemberSearchResultDto } from '@/lib/firebase/member-repository'
+import { subscribeDesignSummaries } from '@/lib/firebase/design-repository'
+import type { Design, Folder } from '@/lib/models/types'
 import { cn } from '@/lib/utils'
 
 interface SearchResult {
@@ -39,18 +39,40 @@ export function GlobalSearch({ trigger }: { trigger: React.ReactElement }) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [folders, setFolders] = useState<Folder[]>([])
-  const [members, setMembers] = useState<Member[]>([])
+  const [memberHits, setMemberHits] = useState<MemberSearchResultDto[]>([])
   const [designs, setDesigns] = useState<Design[]>([])
 
   useEffect(() => {
     if (!workspaceId || !open) return
     const unsubs = [
       subscribeFolders(workspaceId, setFolders),
-      subscribeAllMembers(workspaceId, setMembers),
-      subscribeDesigns(workspaceId, setDesigns),
+      subscribeDesignSummaries(workspaceId, setDesigns),
     ]
     return () => unsubs.forEach((u) => u())
   }, [workspaceId, open])
+
+  // Debounced server-side member search (0 member downloads on dialog open!)
+  useEffect(() => {
+    const trimmed = query.trim()
+    if (!workspaceId || !open || !trimmed) {
+      setMemberHits([])
+      return
+    }
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      searchMembers(workspaceId, trimmed, 15)
+        .then((hits) => {
+          if (!cancelled) setMemberHits(hits)
+        })
+        .catch(() => {
+          if (!cancelled) setMemberHits([])
+        })
+    }, 200)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [workspaceId, open, query])
 
   const results = useMemo<SearchResult[]>(() => {
     const q = query.toLowerCase().trim()
@@ -68,23 +90,16 @@ export function GlobalSearch({ trigger }: { trigger: React.ReactElement }) {
       })
     })
 
-    // Members
-    members
-      .filter((m) =>
-        `${m.firstName} ${m.lastName}`.toLowerCase().includes(q) ||
-        m.employeeId.toLowerCase().includes(q) ||
-        m.department.toLowerCase().includes(q),
-      )
-      .slice(0, 15)
-      .forEach((m) => {
-        out.push({
-          id: m.id,
-          type: 'member',
-          title: `${m.firstName} ${m.lastName}`,
-          subtitle: [m.department, m.employeeId].filter(Boolean).join(' · ') || 'Member',
-          href: `/data-upload/${m.folderId}`,
-        })
+    // Members (already filtered & limited to 15 on server)
+    memberHits.forEach((m) => {
+      out.push({
+        id: m.id,
+        type: 'member',
+        title: m.title,
+        subtitle: m.subtitle,
+        href: `/data-upload/${m.folderId}`,
       })
+    })
 
     // Designs
     designs.filter((d) => d.name.toLowerCase().includes(q)).forEach((d) => {
@@ -98,7 +113,7 @@ export function GlobalSearch({ trigger }: { trigger: React.ReactElement }) {
     })
 
     return out.slice(0, 30)
-  }, [query, folders, members, designs])
+  }, [query, folders, memberHits, designs])
 
   const handleSelect = (result: SearchResult) => {
     router.push(result.href)

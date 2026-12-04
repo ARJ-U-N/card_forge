@@ -294,6 +294,7 @@ async function writeDriveJsonFile<T>(
   fileName: string,
   data: T,
   knownFileId?: string | null,
+  appProperties?: Record<string, string>,
 ): Promise<string> {
   const { drive } = await getAuthenticatedDriveClient()
   const payload = JSON.stringify(data)
@@ -304,6 +305,7 @@ async function writeDriveJsonFile<T>(
     try {
       await drive.files.update({
         fileId,
+        ...(appProperties ? { requestBody: { appProperties } } : {}),
         media: {
           mimeType: 'application/json',
           body: Readable.from(Buffer.from(payload, 'utf8')),
@@ -325,6 +327,7 @@ async function writeDriveJsonFile<T>(
       name: fileName,
       mimeType: 'application/json',
       parents: [parentId],
+      ...(appProperties ? { appProperties } : {}),
     },
     media: {
       mimeType: 'application/json',
@@ -554,12 +557,54 @@ export async function readDesignPack(
   return structuredClone(pack.design)
 }
 
+function toDesignSummary(d: Design): Design {
+  const safeBg = (bg: string | undefined, fallback: string) =>
+    bg && !bg.startsWith('data:') && bg.length < 512 ? bg : fallback
+  return {
+    id: d.id,
+    workspaceId: d.workspaceId,
+    name: d.name,
+    folderId: d.folderId ?? null,
+    templateId: d.templateId ?? null,
+    cardConfiguration: {
+      ...d.cardConfiguration,
+      frontBackground: safeBg(d.cardConfiguration.frontBackground, '#ffffff'),
+      backBackground: safeBg(d.cardConfiguration.backBackground, '#ffffff'),
+    },
+    frontDocument: {
+      elements: [],
+      background: safeBg(d.frontDocument?.background, '#ffffff'),
+    },
+    backDocument: {
+      elements: [],
+      background: safeBg(d.backDocument?.background, '#ffffff'),
+    },
+    createdAt: d.createdAt,
+    updatedAt: d.updatedAt,
+  }
+}
+
 export async function listWorkspaceDesigns(workspaceId: string): Promise<Design[]> {
   const wsIndex = await readWorkspaceIndex(workspaceId)
   const ids = Object.keys(wsIndex.designFiles)
   if (ids.length === 0) return []
   const designs = await Promise.all(ids.map((id) => readDesignPack(workspaceId, id)))
   return designs.filter((d): d is Design => d !== null)
+}
+
+/**
+ * Lightweight design summaries (strips `elements`, embedded base64 images, PDFs,
+ * and custom font payloads so list/picker responses stay a few KB).
+ */
+export async function listWorkspaceDesignSummaries(workspaceId: string): Promise<Design[]> {
+  const cacheKey = `design-summaries:${workspaceId}`
+  const cached = getCached<Design[]>(cacheKey)
+  if (cached) return cached
+
+  const full = await listWorkspaceDesigns(workspaceId)
+  const summaries = full.map(toDesignSummary)
+  setCached(cacheKey, summaries)
+  return structuredClone(summaries)
 }
 
 export async function saveDesignPack(workspaceId: string, design: Design): Promise<void> {
@@ -588,6 +633,8 @@ export async function saveDesignPack(workspaceId: string, design: Design): Promi
     },
   })
 
+  invalidateCache(`design-summaries:${workspaceId}`)
+
   if (!knownFileId || wsIndex.designFiles[design.id]?.fileId !== savedFileId) {
     await mutateWorkspaceIndex(workspaceId, (idx) => {
       idx.designFiles[design.id] = { fileId: savedFileId, updatedAt: design.updatedAt }
@@ -598,6 +645,7 @@ export async function saveDesignPack(workspaceId: string, design: Design): Promi
 export async function removeDesignPack(workspaceId: string, designId: string): Promise<void> {
   const cacheKey = `design:${workspaceId}:${designId}`
   invalidateCache(cacheKey)
+  invalidateCache(`design-summaries:${workspaceId}`)
   let fileIdToDelete: string | null = null
   await mutateWorkspaceIndex(workspaceId, (idx) => {
     fileIdToDelete = idx.designFiles[designId]?.fileId ?? null
@@ -723,10 +771,16 @@ async function mutateSingleShard<R>(
     },
     saveFresh: async (pack, fid) => {
       const { membersDirId } = await getWorkspaceDataDirs(workspaceId)
-      return writeDriveJsonFile(membersDirId, `${shardKey}.json`, pack, fid)
+      return writeDriveJsonFile(membersDirId, `${shardKey}.json`, pack, fid, {
+        v: String(pack.version),
+        c: String(pack.members.length),
+        u: pack.updatedAt,
+      })
     },
     mutate,
   })
+
+  invalidateCache(`mpack-dir-meta:${workspaceId}`)
 
   // ONLY touch index.json when a brand-new shard file was created!
   if (outcome.wasCreated || !knownFileId) {
@@ -825,15 +879,65 @@ export async function appendMembersToSubfolder(
   })
 }
 
+interface DrivePackMetaEntry {
+  id: string
+  v?: number
+  c?: number
+  u: string
+}
+
+/**
+ * Fetch lightweight metadata (`appProperties.v/c/u`) for all member pack files
+ * in 1 `drive.files.list` call (zero JSON media downloads!).
+ */
+async function fetchMemberDirDriveMeta(
+  workspaceId: string,
+): Promise<Record<string, DrivePackMetaEntry>> {
+  const metaCacheKey = `mpack-dir-meta:${workspaceId}`
+  const cached = getCached<Record<string, DrivePackMetaEntry>>(metaCacheKey)
+  if (cached) return cached
+
+  const { membersDirId } = await getWorkspaceDataDirs(workspaceId)
+  const { drive } = await getAuthenticatedDriveClient()
+  const out: Record<string, DrivePackMetaEntry> = {}
+
+  let pageToken: string | undefined
+  do {
+    const res = await drive.files.list({
+      q: `'${membersDirId}' in parents and trashed=false`,
+      fields: 'nextPageToken,files(id,name,modifiedTime,appProperties)',
+      pageSize: 1000,
+      pageToken,
+      spaces: 'drive',
+    })
+    for (const f of res.data.files ?? []) {
+      if (!f.id || !f.name?.endsWith('.json')) continue
+      const shardKey = f.name.slice(0, -5)
+      const props = f.appProperties ?? undefined
+      const vRaw = props?.v !== undefined ? Number(props.v) : NaN
+      const cRaw = props?.c !== undefined ? Number(props.c) : NaN
+      out[shardKey] = {
+        id: f.id,
+        v: Number.isFinite(vRaw) ? vRaw : undefined,
+        c: Number.isFinite(cRaw) ? cRaw : undefined,
+        u: props?.u || f.modifiedTime || '',
+      }
+      _fileIdCache.set(`${membersDirId}/${f.name}`, f.id)
+    }
+    pageToken = res.data.nextPageToken ?? undefined
+  } while (pageToken)
+
+  setCached(metaCacheKey, out)
+  return out
+}
+
 /**
  * Return lightweight pack headers `{ key, folderId, subfolderId, version, count }`
  * for per-pack client fetching & polling.
  *
- * Server-side filtering:
- *   - `folderId` omitted/null -> all packs in workspace
- *   - `folderId` set, `subfolderId === undefined` -> all packs in that school/folder ("All Classes")
- *   - `folderId` set, `subfolderId === null` -> only root packs (`<folderId>__root[#n]`) for schools without subfolders
- *   - `folderId` set, `typeof subfolderId === 'string'` -> only that single class's packs (`<folderId>__<subfolderId>[#n]`)
+ * Uses 1 metadata-only `files.list` call (`appProperties`) instead of downloading
+ * every pack file, falling back seamlessly to `readMemberPackByKey` only for
+ * legacy pack files written before `appProperties` was added.
  */
 export async function listMemberPackHeaders(
   workspaceId: string,
@@ -852,9 +956,37 @@ export async function listMemberPackHeaders(
   })
   if (entries.length === 0) return []
 
+  const needsDirMeta = entries.some(([key]) => !getCached<MemberPack>(`mpack:${workspaceId}:${key}`))
+  const dirMeta = needsDirMeta ? await fetchMemberDirDriveMeta(workspaceId) : {}
+
   const headers = await Promise.all(
     entries.map(async ([key, ref]) => {
       const parsed = parseMemberPackKey(key)
+      const inMem = getCached<MemberPack>(`mpack:${workspaceId}:${key}`)
+      if (inMem) {
+        return {
+          key,
+          folderId: parsed.folderId,
+          subfolderId: parsed.subfolderId,
+          version: inMem.version,
+          count: inMem.members.length,
+          updatedAt: inMem.updatedAt,
+        } satisfies MemberPackHeader
+      }
+
+      const meta = dirMeta[key]
+      if (meta && meta.v !== undefined && meta.c !== undefined) {
+        return {
+          key,
+          folderId: parsed.folderId,
+          subfolderId: parsed.subfolderId,
+          version: meta.v,
+          count: meta.c,
+          updatedAt: meta.u,
+        } satisfies MemberPackHeader
+      }
+
+      // Legacy fallback: file has no `appProperties` yet -> read once
       const pack = await readMemberPackByKey(workspaceId, key, ref.fileId)
       return {
         key,
@@ -900,6 +1032,76 @@ export async function getFolderMemberCountFromPacks(
 ): Promise<number> {
   const headers = await listMemberPackHeaders(workspaceId, folderId)
   return headers.reduce((sum, h) => sum + h.count, 0)
+}
+
+export interface MemberSearchHit {
+  id: string
+  folderId: string
+  title: string
+  subtitle: string
+}
+
+/**
+ * Server-side member search (bounded concurrency, stops scanning once enough
+ * matches are collected, and supports both standard fields & dynamic table columns).
+ */
+export async function searchWorkspaceMembers(
+  workspaceId: string,
+  rawQuery: string,
+  limit = 15,
+  restrictFolderId?: string | null,
+): Promise<MemberSearchHit[]> {
+  const q = rawQuery.trim().toLowerCase()
+  if (!q || limit <= 0) return []
+
+  const idx = await readWorkspaceIndex(workspaceId)
+  const entries = Object.entries(idx.memberPacks).filter(([key]) =>
+    restrictFolderId ? packKeyBelongsToFolder(key, restrictFolderId) : true,
+  )
+  if (entries.length === 0) return []
+
+  const hits: MemberSearchHit[] = []
+  const BATCH = 6
+
+  for (let i = 0; i < entries.length && hits.length < limit; i += BATCH) {
+    const slice = entries.slice(i, i + BATCH)
+    const packs = await Promise.all(
+      slice.map(([key, ref]) => readMemberPackByKey(workspaceId, key, ref.fileId)),
+    )
+    for (const pack of packs) {
+      if (hits.length >= limit) break
+      const folder = idx.folders[pack.folderId]
+      const nameCol = folder?.tableColumnRoles
+        ? Object.entries(folder.tableColumnRoles).find(([, r]) => r?.isTableName)?.[0] ?? null
+        : null
+
+      for (const m of pack.members) {
+        if (hits.length >= limit) break
+        const fullName = `${m.firstName} ${m.lastName}`.trim()
+        const dynName = nameCol ? (m.customFields?.[nameCol] ?? '').trim() : ''
+        const matched =
+          fullName.toLowerCase().includes(q) ||
+          dynName.toLowerCase().includes(q) ||
+          m.employeeId.toLowerCase().includes(q) ||
+          m.department.toLowerCase().includes(q) ||
+          Object.values(m.customFields ?? {}).some((v) => v.toLowerCase().includes(q))
+
+        if (matched) {
+          const title = dynName || fullName || m.employeeId || 'Member'
+          const subtitle =
+            [m.department || folder?.name, m.employeeId].filter(Boolean).join(' · ') || 'Member'
+          hits.push({
+            id: m.id,
+            folderId: m.folderId,
+            title,
+            subtitle,
+          })
+        }
+      }
+    }
+  }
+
+  return hits
 }
 
 export async function getNextRowNumberFromPacks(
@@ -953,55 +1155,93 @@ export async function deleteFolderMemberPacks(
   for (const k of keysToDelete) {
     invalidateCache(`mpack:${workspaceId}:${k}`)
   }
+  invalidateCache(`mpack-dir-meta:${workspaceId}`)
   await Promise.all(fileIdsToDelete.map((fid) => deleteDriveFileSafe(fid)))
 }
 
-/** Two-step pure update (safe across retries). */
+/**
+ * Partition pack entries into separate `[primaryPass, fallbackPass]` arrays so
+ * `hintFolderId`'s shards are scanned completely FIRST without touching any
+ * other school's shards unless a member ID was not found in the hinted school.
+ */
+function partitionPackPasses(
+  entries: Array<[string, MemberPackRef]>,
+  hintFolderId?: string | null,
+): Array<Array<[string, MemberPackRef]>> {
+  if (!hintFolderId) return entries.length > 0 ? [entries] : []
+  const primary: Array<[string, MemberPackRef]> = []
+  const fallback: Array<[string, MemberPackRef]> = []
+  for (const entry of entries) {
+    if (packKeyBelongsToFolder(entry[0], hintFolderId)) primary.push(entry)
+    else fallback.push(entry)
+  }
+  const passes: Array<Array<[string, MemberPackRef]>> = []
+  if (primary.length > 0) passes.push(primary)
+  if (fallback.length > 0) passes.push(fallback)
+  return passes
+}
+
+const PACK_SCAN_BATCH = 6
+
+/** Two-step pure update (hinted + parallel shard scan with full-scan fallback; safe across retries). */
 export async function updateMemberAcrossPacks(
   workspaceId: string,
   memberId: string,
   updates: Partial<Member>,
+  hintFolderId?: string | null,
 ): Promise<{ foundFolderId: string | null }> {
   const idx = await readWorkspaceIndex(workspaceId)
-  for (const [key, ref] of Object.entries(idx.memberPacks)) {
-    const pack = await readMemberPackByKey(workspaceId, key, ref.fileId)
-    const found = pack.members.find((m) => m.id === memberId)
-    if (!found) continue
+  const passes = partitionPackPasses(Object.entries(idx.memberPacks), hintFolderId)
 
-    const parsed = parseMemberPackKey(key)
-    const newFolderId = updates.folderId ?? found.folderId
-    const newSubfolderId =
-      updates.subfolderId !== undefined ? updates.subfolderId : found.subfolderId
+  for (const pass of passes) {
+    for (let i = 0; i < pass.length; i += PACK_SCAN_BATCH) {
+      const batch = pass.slice(i, i + PACK_SCAN_BATCH)
+      const loaded = await Promise.all(
+        batch.map(async ([key, ref]) => ({
+          key,
+          ref,
+          pack: await readMemberPackByKey(workspaceId, key, ref.fileId),
+        })),
+      )
 
-    if (newFolderId === parsed.folderId && newSubfolderId === parsed.subfolderId) {
-      await mutateSingleShard(workspaceId, key, ref.fileId, (draft) => {
-        const target = draft.members.find((m) => m.id === memberId)
-        if (target) {
-          Object.assign(target, updates, {
-            id: memberId,
-            workspaceId,
-            updatedAt: new Date().toISOString(),
-          })
+      const match = loaded.find((item) => item.pack.members.some((m) => m.id === memberId))
+      if (!match) continue
+
+      const { key, ref, pack } = match
+      const found = pack.members.find((m) => m.id === memberId)!
+      const parsed = parseMemberPackKey(key)
+      const newFolderId = updates.folderId ?? found.folderId
+      const newSubfolderId =
+        updates.subfolderId !== undefined ? updates.subfolderId : found.subfolderId
+
+      if (newFolderId === parsed.folderId && newSubfolderId === parsed.subfolderId) {
+        await mutateSingleShard(workspaceId, key, ref.fileId, (draft) => {
+          const target = draft.members.find((m) => m.id === memberId)
+          if (target) {
+            Object.assign(target, updates, {
+              id: memberId,
+              workspaceId,
+              updatedAt: new Date().toISOString(),
+            })
+          }
+        })
+      } else {
+        const movedCopy: Member = {
+          ...found,
+          ...updates,
+          id: memberId,
+          workspaceId,
+          folderId: newFolderId,
+          subfolderId: newSubfolderId,
+          updatedAt: new Date().toISOString(),
         }
-      })
-    } else {
-      // Step 1: Construct moved copy cleanly without side-effect accumulation
-      const movedCopy: Member = {
-        ...found,
-        ...updates,
-        id: memberId,
-        workspaceId,
-        folderId: newFolderId,
-        subfolderId: newSubfolderId,
-        updatedAt: new Date().toISOString(),
+        await mutateSingleShard(workspaceId, key, ref.fileId, (draft) => {
+          draft.members = draft.members.filter((m) => m.id !== memberId)
+        })
+        await appendMembersToSubfolder(workspaceId, newFolderId, newSubfolderId, () => [movedCopy])
       }
-      // Step 2: Pure removal from source shard, then append to destination subfolder
-      await mutateSingleShard(workspaceId, key, ref.fileId, (draft) => {
-        draft.members = draft.members.filter((m) => m.id !== memberId)
-      })
-      await appendMembersToSubfolder(workspaceId, newFolderId, newSubfolderId, () => [movedCopy])
+      return { foundFolderId: found.folderId }
     }
-    return { foundFolderId: found.folderId }
   }
   return { foundFolderId: null }
 }
@@ -1009,55 +1249,96 @@ export async function updateMemberAcrossPacks(
 export async function deleteMembersAcrossPacks(
   workspaceId: string,
   memberIds: string[],
+  hintFolderId?: string | null,
 ): Promise<void> {
+  const remaining = new Set(memberIds)
+  if (remaining.size === 0) return
   const idSet = new Set(memberIds)
-  if (idSet.size === 0) return
   const idx = await readWorkspaceIndex(workspaceId)
+  const passes = partitionPackPasses(Object.entries(idx.memberPacks), hintFolderId)
 
-  for (const [key, ref] of Object.entries(idx.memberPacks)) {
-    const pack = await readMemberPackByKey(workspaceId, key, ref.fileId)
-    if (!pack.members.some((m) => idSet.has(m.id))) continue
+  for (const pass of passes) {
+    if (remaining.size === 0) break
+    for (let i = 0; i < pass.length && remaining.size > 0; i += PACK_SCAN_BATCH) {
+      const batch = pass.slice(i, i + PACK_SCAN_BATCH)
+      const loaded = await Promise.all(
+        batch.map(async ([key, ref]) => ({
+          key,
+          ref,
+          pack: await readMemberPackByKey(workspaceId, key, ref.fileId),
+        })),
+      )
 
-    await mutateSingleShard(workspaceId, key, ref.fileId, (draft) => {
-      draft.members = draft.members.filter((m) => !idSet.has(m.id))
-    })
+      for (const { key, ref, pack } of loaded) {
+        let hit = false
+        for (const m of pack.members) {
+          if (idSet.has(m.id)) {
+            hit = true
+            remaining.delete(m.id)
+          }
+        }
+        if (!hit) continue
+
+        await mutateSingleShard(workspaceId, key, ref.fileId, (draft) => {
+          draft.members = draft.members.filter((m) => !idSet.has(m.id))
+        })
+      }
+    }
   }
 }
 
-/** Two-step pure move (reads matching rows first, then applies pure filter + pure append). */
+/** Two-step pure move (hinted + parallel shard scan with full-scan fallback). */
 export async function moveMembersAcrossPacks(
   workspaceId: string,
   memberIds: string[],
   targetFolderId: string,
   targetSubfolderId: string | null,
+  hintSourceFolderId?: string | null,
 ): Promise<void> {
   const idSet = new Set(memberIds)
+  const remaining = new Set(memberIds)
   if (idSet.size === 0) return
   const targetBase = memberPackBaseKey(targetFolderId, targetSubfolderId)
   const idx = await readWorkspaceIndex(workspaceId)
+  const candidates = Object.entries(idx.memberPacks).filter(
+    ([key]) => parseMemberPackKey(key).baseKey !== targetBase,
+  )
+  const passes = partitionPackPasses(candidates, hintSourceFolderId)
 
-  // Step 1: Read & snapshot rows to move (pure read, no outer array mutation inside retry!)
+  // Step 1: Read & snapshot rows to move (stops scanning once all requested IDs are found!)
   const toMoveById = new Map<string, Member>()
   const touchedSourceShards: Array<{ key: string; fileId: string }> = []
   const now = new Date().toISOString()
 
-  for (const [key, ref] of Object.entries(idx.memberPacks)) {
-    const parsed = parseMemberPackKey(key)
-    if (parsed.baseKey === targetBase) continue
-    const pack = await readMemberPackByKey(workspaceId, key, ref.fileId)
-    let hit = false
-    for (const m of pack.members) {
-      if (idSet.has(m.id)) {
-        hit = true
-        toMoveById.set(m.id, {
-          ...m,
-          folderId: targetFolderId,
-          subfolderId: targetSubfolderId,
-          updatedAt: now,
-        })
+  for (const pass of passes) {
+    if (remaining.size === 0) break
+    for (let i = 0; i < pass.length && remaining.size > 0; i += PACK_SCAN_BATCH) {
+      const batch = pass.slice(i, i + PACK_SCAN_BATCH)
+      const loaded = await Promise.all(
+        batch.map(async ([key, ref]) => ({
+          key,
+          ref,
+          pack: await readMemberPackByKey(workspaceId, key, ref.fileId),
+        })),
+      )
+
+      for (const { key, ref, pack } of loaded) {
+        let hit = false
+        for (const m of pack.members) {
+          if (idSet.has(m.id)) {
+            hit = true
+            remaining.delete(m.id)
+            toMoveById.set(m.id, {
+              ...m,
+              folderId: targetFolderId,
+              subfolderId: targetSubfolderId,
+              updatedAt: now,
+            })
+          }
+        }
+        if (hit) touchedSourceShards.push({ key, fileId: ref.fileId })
       }
     }
-    if (hit) touchedSourceShards.push({ key, fileId: ref.fileId })
   }
 
   if (toMoveById.size === 0) return

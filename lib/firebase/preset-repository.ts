@@ -73,5 +73,6 @@ export function subscribePrintPresets(
     },
     onChange,
     onError,
+    `presets:${workspaceId}`,
   )
 }

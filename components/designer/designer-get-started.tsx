@@ -45,7 +45,7 @@ import {
   getOfficialTemplates,
   seedOfficialTemplates,
 } from '@/lib/firebase/template-repository'
-import { createDesign, subscribeDesigns } from '@/lib/firebase/design-repository'
+import { createDesign, subscribeDesignSummaries } from '@/lib/firebase/design-repository'
 import { subscribeFolders } from '@/lib/firebase/folder-repository'
 import { DEFAULT_CARD_CONFIG, type Design, type Folder, type Template } from '@/lib/models/types'
 
@@ -103,7 +103,7 @@ export function DesignerGetStarted() {
   // Subscribe to all designs (to enforce one-design-per-folder)
   useEffect(() => {
     if (!workspaceId) return
-    const unsub = subscribeDesigns(workspaceId, setDesigns)
+    const unsub = subscribeDesignSummaries(workspaceId, setDesigns)
     return unsub
   }, [workspaceId])
 

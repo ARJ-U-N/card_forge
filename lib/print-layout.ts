@@ -602,16 +602,17 @@ export async function generatePDF(
   const CROP_LEN = 3 // mm
   const CROP_OFFSET = 1 // mm from card edge
 
-  // Pre-rotate images if needed (only done once per unique data URL)
-  if (layout.rotateCards) {
-    onProgress?.(0, totalPages, 'Preparing rotated card images…')
-    const uniqueUrls = new Set<string>()
-    for (const card of cards) {
-      uniqueUrls.add(card.frontDataUrl)
-      uniqueUrls.add(card.backDataUrl)
+  try {
+    // Pre-rotate images if needed (only done once per unique data URL)
+    if (layout.rotateCards) {
+      onProgress?.(0, totalPages, 'Preparing rotated card images…')
+      const uniqueUrls = new Set<string>()
+      for (const card of cards) {
+        uniqueUrls.add(card.frontDataUrl)
+        uniqueUrls.add(card.backDataUrl)
+      }
+      await Promise.all(Array.from(uniqueUrls).map((url) => rotateImageData90(url)))
     }
-    await Promise.all(Array.from(uniqueUrls).map((url) => rotateImageData90(url)))
-  }
 
   // ── Page-level /Rotate 180 for 'rotate-page-180' back arrangement ──────
   // Uses the same proven mechanism as rotated-90 mode: inject /Rotate into
@@ -782,8 +783,12 @@ export async function generatePDF(
     await new Promise((r) => setTimeout(r, 0))
   }
 
-  onProgress?.(totalPages, totalPages, 'Finalizing PDF…')
-  return pdf.output('blob')
+    onProgress?.(totalPages, totalPages, 'Finalizing PDF…')
+    return pdf.output('blob')
+  } finally {
+    // Release rotated full-resolution card PNGs immediately after PDF output
+    rotatedImageCache.clear()
+  }
 }
 
 // ---------------------------------------------------------------------------

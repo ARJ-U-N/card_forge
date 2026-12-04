@@ -52,6 +52,7 @@ export function subscribeToUser(
     },
     onChange,
     onError,
+    `user:${uid}`,
   )
 }
 
@@ -68,6 +69,7 @@ export function subscribeToWorkspace(
     },
     onChange,
     onError,
+    `workspace:${id}`,
   )
 }
 

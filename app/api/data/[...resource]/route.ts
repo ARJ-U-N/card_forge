@@ -40,6 +40,7 @@ import {
   getNextRowNumberFromPacks,
   listMemberPackHeaders,
   listWorkspaceDesigns,
+  listWorkspaceDesignSummaries,
   memberPackBaseKey,
   moveMembersAcrossPacks,
   mutateGlobalIndex,
@@ -54,6 +55,7 @@ import {
   readWorkspaceIndex,
   removeDesignPack,
   saveDesignPack,
+  searchWorkspaceMembers,
   updateMemberAcrossPacks,
 } from '@/lib/drive-store/pack-store'
 
@@ -596,6 +598,30 @@ async function handleDataRequest(
           return NextResponse.json({ packs })
         }
 
+        // Lightweight per-folder member counts (powered by metadata pack headers — 0 pack downloads!)
+        if (subAction === 'counts') {
+          const scopeFolderId =
+            authCtx.user.role === 'portal' ? (authCtx.user.portalFolderId ?? '__none__') : null
+          const headers = await listMemberPackHeaders(workspaceId, scopeFolderId)
+          const counts: Record<string, number> = {}
+          let total = 0
+          for (const h of headers) {
+            counts[h.folderId] = (counts[h.folderId] ?? 0) + h.count
+            total += h.count
+          }
+          return NextResponse.json({ counts, total })
+        }
+
+        // Server-side member search (returns <= limit lightweight hits instead of all workspace rows)
+        if (subAction === 'search') {
+          const q = sp.get('q') ?? ''
+          const limit = Math.min(50, Math.max(1, Number(sp.get('limit') ?? '15') || 15))
+          const scopeFolderId =
+            authCtx.user.role === 'portal' ? (authCtx.user.portalFolderId ?? '__none__') : null
+          const results = await searchWorkspaceMembers(workspaceId, q, limit, scopeFolderId)
+          return NextResponse.json({ results })
+        }
+
         // Fetch a single shard pack (< 1,500 rows, < 1.5 MB)
         if (subAction === 'pack') {
           const key = sp.get('key') ?? ''
@@ -712,28 +738,45 @@ async function handleDataRequest(
 
         const now = new Date().toISOString()
         let created = 0
+        const nextOrderByFolder = new Map<string, number>()
+
         for (const g of groups.values()) {
+          const needsServerOrder = g.rows.some((r) => typeof r.displayOrder !== 'number')
+          if (needsServerOrder && !nextOrderByFolder.has(g.folderId)) {
+            const startOrder = await getNextDisplayOrderFromPacks(workspaceId, g.folderId)
+            nextOrderByFolder.set(g.folderId, startOrder - 1)
+          }
+
           const inserted = await appendMembersToSubfolder(
             workspaceId,
             g.folderId,
             g.subfolderId,
             (currentMaxRow) => {
               let runningRow = currentMaxRow
-              return g.rows.map((row) => {
+              let runningOrder = nextOrderByFolder.get(g.folderId) ?? 0
+              const built = g.rows.map((row) => {
                 const assignedRow =
                   typeof row.rowNumber === 'number' ? row.rowNumber : ++runningRow
                 if (assignedRow > runningRow) runningRow = assignedRow
+
+                const assignedOrder =
+                  typeof row.displayOrder === 'number' ? row.displayOrder : ++runningOrder
+                if (assignedOrder > runningOrder) runningOrder = assignedOrder
+
                 return {
                   ...row,
                   id: generatePackId(),
                   workspaceId,
                   subfolderId: g.subfolderId,
                   rowNumber: assignedRow,
+                  displayOrder: assignedOrder,
                   customFields: row.customFields ?? {},
                   createdAt: now,
                   updatedAt: now,
                 }
               })
+              nextOrderByFolder.set(g.folderId, runningOrder)
+              return built
             },
           )
           created += inserted.length
@@ -742,7 +785,11 @@ async function handleDataRequest(
       }
 
       if (subAction === 'update') {
-        const { memberId, data } = body as { memberId: string; data: Partial<Member> }
+        const { memberId, data, sourceFolderId } = body as {
+          memberId: string
+          data: Partial<Member>
+          sourceFolderId?: string
+        }
         if (
           authCtx.user.role === 'portal' &&
           data.folderId &&
@@ -750,27 +797,41 @@ async function handleDataRequest(
         ) {
           return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
         }
-        await updateMemberAcrossPacks(workspaceId, memberId, data)
+        const hintFolderId =
+          authCtx.user.role === 'portal'
+            ? authCtx.user.portalFolderId
+            : (sourceFolderId ?? data.folderId ?? null)
+        await updateMemberAcrossPacks(workspaceId, memberId, data, hintFolderId)
         return NextResponse.json({ ok: true })
       }
 
       if (subAction === 'delete') {
-        const { memberId } = body as { memberId: string }
-        await deleteMembersAcrossPacks(workspaceId, [memberId])
+        const { memberId, folderId: hint } = body as { memberId: string; folderId?: string }
+        const hintFolderId =
+          authCtx.user.role === 'portal' ? authCtx.user.portalFolderId : (hint ?? null)
+        await deleteMembersAcrossPacks(workspaceId, [memberId], hintFolderId)
         return NextResponse.json({ ok: true })
       }
 
       if (subAction === 'delete-many') {
-        const { memberIds } = body as { memberIds: string[] }
-        await deleteMembersAcrossPacks(workspaceId, memberIds ?? [])
+        const { memberIds, folderId: hint } = body as { memberIds: string[]; folderId?: string }
+        const hintFolderId =
+          authCtx.user.role === 'portal' ? authCtx.user.portalFolderId : (hint ?? null)
+        await deleteMembersAcrossPacks(workspaceId, memberIds ?? [], hintFolderId)
         return NextResponse.json({ ok: true })
       }
 
       if (subAction === 'move') {
-        const { memberIds, targetFolderId, targetSubfolderId = null } = body as {
+        const {
+          memberIds,
+          targetFolderId,
+          targetSubfolderId = null,
+          sourceFolderId,
+        } = body as {
           memberIds: string[]
           targetFolderId: string
           targetSubfolderId?: string | null
+          sourceFolderId?: string
         }
         if (
           authCtx.user.role === 'portal' &&
@@ -778,11 +839,14 @@ async function handleDataRequest(
         ) {
           return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
         }
+        const hintFolderId =
+          authCtx.user.role === 'portal' ? authCtx.user.portalFolderId : (sourceFolderId ?? null)
         await moveMembersAcrossPacks(
           workspaceId,
           memberIds ?? [],
           targetFolderId,
           targetSubfolderId ?? null,
+          hintFolderId,
         )
         return NextResponse.json({ ok: true })
       }
@@ -810,7 +874,10 @@ async function handleDataRequest(
           return NextResponse.json({ design })
         }
 
-        let designs = await listWorkspaceDesigns(workspaceId)
+        let designs =
+          sp.get('summary') === '1'
+            ? await listWorkspaceDesignSummaries(workspaceId)
+            : await listWorkspaceDesigns(workspaceId)
         if (authCtx.user.role === 'portal' && authCtx.user.portalFolderId) {
           designs = designs.filter((d) => d.folderId === authCtx.user.portalFolderId)
         }

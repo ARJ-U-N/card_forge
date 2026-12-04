@@ -142,24 +142,31 @@ export async function updateMember(
   workspaceId: string,
   memberId: string,
   data: Partial<Omit<MemberInput, 'workspaceId'>>,
+  sourceFolderId?: string,
 ): Promise<void> {
   await dataApiPost('members/update', {
     workspaceId,
     memberId,
     data,
+    ...(sourceFolderId ? { sourceFolderId } : {}),
   })
   const topics = [`members-all:${workspaceId}`, `members-ws:${workspaceId}`]
   if (data.folderId) topics.push(`members:${workspaceId}:${data.folderId}`)
+  if (sourceFolderId && sourceFolderId !== data.folderId) {
+    topics.push(`members:${workspaceId}:${sourceFolderId}`)
+  }
   notifyDataTopics(...topics)
 }
 
 export async function deleteMember(
   workspaceId: string,
   memberId: string,
+  folderId?: string,
 ): Promise<void> {
   await dataApiPost('members/delete', {
     workspaceId,
     memberId,
+    ...(folderId ? { folderId } : {}),
   })
   notifyDataTopics(
     `members-ws:${workspaceId}`,
@@ -175,10 +182,12 @@ export async function deleteMember(
 export async function deleteMembers(
   workspaceId: string,
   memberIds: string[],
+  folderId?: string,
 ): Promise<void> {
   await dataApiPost('members/delete-many', {
     workspaceId,
     memberIds,
+    ...(folderId ? { folderId } : {}),
   })
   notifyDataTopics(
     `members-ws:${workspaceId}`,
@@ -192,12 +201,14 @@ export async function moveMembers(
   memberIds: string[],
   targetFolderId: string,
   targetSubfolderId: string | null = null,
+  sourceFolderId?: string,
 ): Promise<void> {
   await dataApiPost('members/move', {
     workspaceId,
     memberIds,
     targetFolderId,
     targetSubfolderId,
+    ...(sourceFolderId ? { sourceFolderId } : {}),
   })
   notifyDataTopics(
     `members:${workspaceId}:${targetFolderId}`,
@@ -247,11 +258,14 @@ export function subscribeMembers(
   onError?: (error: Error) => void,
   subfolderId?: string | null,
 ): Unsubscribe {
+  const subShareToken =
+    subfolderId === undefined ? '*' : subfolderId === null ? '__root__' : subfolderId
   return createDataSubscription(
     [`members:${workspaceId}:${folderId}`, `members-ws:${workspaceId}`],
     () => fetchMembersPackByPack(workspaceId, folderId, subfolderId),
     onChange,
     onError,
+    `members:${workspaceId}:${folderId}:${subShareToken}`,
   )
 }
 
@@ -265,7 +279,53 @@ export function subscribeAllMembers(
     () => fetchMembersPackByPack(workspaceId, null),
     onChange,
     onError,
+    `members-all:${workspaceId}`,
   )
+}
+
+export interface WorkspaceMemberCounts {
+  counts: Record<string, number>
+  total: number
+}
+
+/**
+ * Subscribe to lightweight per-folder member counts (`{ counts, total }`)
+ * without downloading any member rows.
+ */
+export function subscribeMemberCounts(
+  workspaceId: string,
+  onChange: (data: WorkspaceMemberCounts) => void,
+  onError?: (error: Error) => void,
+): Unsubscribe {
+  return createDataSubscription(
+    [`members-all:${workspaceId}`, `members-ws:${workspaceId}`, `folders:${workspaceId}`],
+    () => dataApiGet<WorkspaceMemberCounts>('members/counts', { workspaceId }),
+    onChange,
+    onError,
+    `member-counts:${workspaceId}`,
+  )
+}
+
+export interface MemberSearchResultDto {
+  id: string
+  folderId: string
+  title: string
+  subtitle: string
+}
+
+/** Server-side member search (avoids downloading all workspace members for Global Search). */
+export async function searchMembers(
+  workspaceId: string,
+  query: string,
+  limit = 15,
+): Promise<MemberSearchResultDto[]> {
+  if (!query.trim()) return []
+  const res = await dataApiGet<{ results: MemberSearchResultDto[] }>('members/search', {
+    workspaceId,
+    q: query.trim(),
+    limit: String(limit),
+  })
+  return res.results ?? []
 }
 
 export async function getMembersInFolder(

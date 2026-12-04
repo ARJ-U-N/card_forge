@@ -30,6 +30,7 @@ interface Props {
   memberIds: string[]
   folders: Folder[]
   subfolders: Folder[]
+  sourceFolderId?: string
   onMoved?: () => void
 }
 
@@ -40,6 +41,7 @@ export function MoveMemberDialog({
   memberIds,
   folders,
   subfolders,
+  sourceFolderId,
   onMoved,
 }: Props) {
   const [targetFolder, setTargetFolder] = useState<string>('')
@@ -63,6 +65,7 @@ export function MoveMemberDialog({
         memberIds,
         targetFolder,
         targetSubfolder === '__none__' ? null : targetSubfolder,
+        sourceFolderId,
       )
       toast.success(
         `${count} member${count !== 1 ? 's' : ''} moved`,

@@ -126,6 +126,7 @@ export function subscribeFolders(
     },
     onChange,
     onError,
+    `folders:${workspaceId}`,
   )
 }
 

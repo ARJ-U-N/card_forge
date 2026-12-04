@@ -2,7 +2,6 @@
 
 import { useRef, useState } from 'react'
 import { toast } from 'sonner'
-import * as XLSX from 'xlsx'
 import {
   AlertCircleIcon,
   CheckCircleIcon,
@@ -28,7 +27,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { createManyMembers, getNextRowNumber, getNextDisplayOrder } from '@/lib/firebase/member-repository'
+import { createManyMembers } from '@/lib/firebase/member-repository'
 import { updateFolderColumns } from '@/lib/firebase/folder-repository'
 
 // ---------------------------------------------------------------------------
@@ -82,8 +81,9 @@ export function ImportDialog({
     setImported(false)
 
     const reader = new FileReader()
-    reader.onload = (evt) => {
+    reader.onload = async (evt) => {
       try {
+        const XLSX = await import('xlsx')
         const data = new Uint8Array(evt.target?.result as ArrayBuffer)
         const wb = XLSX.read(data, { type: 'array' })
         const sheet = wb.Sheets[wb.SheetNames[0]]
@@ -175,17 +175,10 @@ export function ImportDialog({
         }
       })
 
-      // Get the next available row number for this subfolder
-      const startRowNumber = await getNextRowNumber(workspaceId, folderId, subfolderId ?? null)
-
-      // Get the next available displayOrder for the folder (folder-wide, cross-subfolder)
-      const startDisplayOrder = await getNextDisplayOrder(workspaceId, folderId)
-
-      const count = await createManyMembers(workspaceId, members.map((m, i) => ({
-        ...m,
-        rowNumber: startRowNumber + i,
-        displayOrder: startDisplayOrder + i,
-      })))
+      // `members/create-many` assigns monotonic `rowNumber` (per subfolder) and
+      // `displayOrder` (folder-wide) atomically under the server pack lock —
+      // saving 2 redundant full-folder reads and preventing concurrent import races.
+      const count = await createManyMembers(workspaceId, members)
 
       // Only set folder columns when NO table exists yet (first import creates the table).
       // When a table already exists, do NOT overwrite it with Excel headers.

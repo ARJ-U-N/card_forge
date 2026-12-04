@@ -109,10 +109,27 @@ function resolveDynamicImageSrc(member: Member, fieldName: string): string {
 // ---------------------------------------------------------------------------
 
 const _imgCache = new Map<string, string | null>()
+const MAX_VECTOR_IMG_CACHE = 200
+
+function setVectorImgCache(src: string, val: string | null): void {
+  if (_imgCache.has(src)) {
+    _imgCache.delete(src)
+  } else if (_imgCache.size >= MAX_VECTOR_IMG_CACHE) {
+    const oldest = _imgCache.keys().next().value
+    if (oldest !== undefined) _imgCache.delete(oldest)
+  }
+  _imgCache.set(src, val)
+}
 
 async function loadImageAsDataUrl(src: string): Promise<string | null> {
   if (!src) return null
-  if (_imgCache.has(src)) return _imgCache.get(src) ?? null
+  if (_imgCache.has(src)) {
+    const val = _imgCache.get(src) ?? null
+    // True LRU refresh so shared design backgrounds/logos stay cached across large batches
+    _imgCache.delete(src)
+    _imgCache.set(src, val)
+    return val
+  }
 
   return new Promise((resolve) => {
     const img = new Image()
@@ -125,15 +142,15 @@ async function loadImageAsDataUrl(src: string): Promise<string | null> {
         const ctx = canvas.getContext('2d')!
         ctx.drawImage(img, 0, 0)
         const dataUrl = canvas.toDataURL('image/png')
-        _imgCache.set(src, dataUrl)
+        setVectorImgCache(src, dataUrl)
         resolve(dataUrl)
       } catch {
-        _imgCache.set(src, null)
+        setVectorImgCache(src, null)
         resolve(null)
       }
     }
     img.onerror = () => {
-      _imgCache.set(src, null)
+      setVectorImgCache(src, null)
       resolve(null)
     }
     img.src = src

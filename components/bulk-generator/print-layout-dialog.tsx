@@ -56,7 +56,7 @@ import {
   type PageLayout,
   type PrintPage,
 } from '@/lib/print-layout'
-import { generateVectorPDF } from '@/lib/vector-pdf-renderer'
+import { generateVectorPDF, clearVectorImageCache } from '@/lib/vector-pdf-renderer'
 import {
   batchedVectorPDFExport,
   isFileSystemAccessSupported,
@@ -459,6 +459,7 @@ export function PrintLayoutDialog({ cards, cardOrientation, cardWidthMm, cardHei
       // Dispose the resolution session AFTER generateVectorPDF completes
       // so blob: URLs remain valid during the entire rendering operation
       session?.dispose()
+      clearVectorImageCache()
       setExporting(false)
     }
   }, [design, members, config, totalPages, cancelled, cards, isPortal, addWatermark])
