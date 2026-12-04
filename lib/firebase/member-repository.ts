@@ -1,125 +1,119 @@
+import type { Member } from '@/lib/models/types'
 import {
-  addDoc,
-  collection,
-  deleteDoc,
-  doc,
-  getDocs,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-  serverTimestamp,
-  Timestamp,
-  updateDoc,
-  where,
-  writeBatch,
-  type DocumentData,
-  type DocumentSnapshot,
+  createDataSubscription,
+  dataApiGet,
+  dataApiPost,
+  notifyDataTopics,
   type Unsubscribe,
-} from 'firebase/firestore'
-import { getDb } from './client'
-import { COLLECTIONS, type Member } from '@/lib/models/types'
+} from '@/lib/drive-store/client-api'
 
 // ---------------------------------------------------------------------------
-// Helpers
+// Per-pack client loading & version-diff caching (Vercel < 4.5 MB safe!)
+//
+// Instead of downloading 60,000 students in a single giant HTTP response:
+//   1. Fetch lightweight pack manifest `GET /api/data/members/packs`
+//   2. Fetch individual packs (<= 1,500 rows each, < 1.5 MB) with 4-way concurrency
+//   3. Cache `{ version, members }` per pack in memory so 30s polls ONLY download
+//      packs whose `version` actually changed!
 // ---------------------------------------------------------------------------
 
-function membersCol(workspaceId: string) {
-  return collection(getDb(), COLLECTIONS.workspaces, workspaceId, COLLECTIONS.members)
+interface PackHeaderDto {
+  key: string
+  folderId: string
+  subfolderId: string | null
+  version: number
+  count: number
 }
 
-function memberDoc(workspaceId: string, memberId: string) {
-  return doc(getDb(), COLLECTIONS.workspaces, workspaceId, COLLECTIONS.members, memberId)
+const PACK_FETCH_CONCURRENCY = 4
+const _clientPackCache = new Map<string, { version: number; members: Member[] }>()
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let nextIdx = 0
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++
+      results[idx] = await worker(items[idx])
+    }
+  })
+  await Promise.all(runners)
+  return results
 }
 
-function toIso(value: unknown): string {
-  if (value instanceof Timestamp) return value.toDate().toISOString()
-  return new Date().toISOString()
-}
+async function fetchMembersPackByPack(
+  workspaceId: string,
+  folderId?: string | null,
+  subfolderId?: string | null,
+): Promise<Member[]> {
+  const subfolderParam =
+    subfolderId === undefined ? undefined : subfolderId === null ? '__root__' : subfolderId
+  const manifest = await dataApiGet<{ packs: PackHeaderDto[] }>('members/packs', {
+    workspaceId,
+    folderId: folderId ?? undefined,
+    subfolderId: subfolderParam,
+  })
+  const headers = manifest.packs ?? []
+  if (headers.length === 0) return []
 
-function mapMember(snap: DocumentSnapshot<DocumentData>): Member | null {
-  const d = snap.data()
-  if (!d) return null
-  return {
-    id: snap.id,
-    workspaceId: d.workspaceId ?? '',
-    folderId: d.folderId ?? '',
-    subfolderId: d.subfolderId ?? null,
-    firstName: d.firstName ?? '',
-    lastName: d.lastName ?? '',
-    dateOfBirth: d.dateOfBirth ?? '',
-    title: d.title ?? '',
-    gender: d.gender ?? '',
-    employeeId: d.employeeId ?? '',
-    idNumber: d.idNumber ?? '',
-    department: d.department ?? '',
-    hireDate: d.hireDate ?? '',
-    expireDate: d.expireDate ?? '',
-    parentPhone: d.parentPhone ?? '',
-    branch: d.branch ?? '',
-    roomId: d.roomId ?? '',
-    profileImage: d.profileImage ?? '',
-    signature: d.signature ?? '',
-    fingerprint: d.fingerprint ?? '',
-    divisionLogo: d.divisionLogo ?? '',
-    rowNumber: typeof d.rowNumber === 'number' ? d.rowNumber : undefined,
-    displayOrder: typeof d.displayOrder === 'number' ? d.displayOrder : undefined,
-    customFields: d.customFields ?? {},
-    createdAt: toIso(d.createdAt),
-    updatedAt: toIso(d.updatedAt),
+  const toDownload = headers.filter((h) => {
+    const cached = _clientPackCache.get(`${workspaceId}::${h.key}`)
+    return !cached || cached.version !== h.version
+  })
+
+  if (toDownload.length > 0) {
+    await mapWithConcurrency(toDownload, PACK_FETCH_CONCURRENCY, async (h) => {
+      const res = await dataApiGet<{ key: string; version: number; members: Member[] }>(
+        'members/pack',
+        { workspaceId, key: h.key },
+      )
+      _clientPackCache.set(`${workspaceId}::${h.key}`, {
+        version: res.version,
+        members: res.members ?? [],
+      })
+    })
   }
+
+  const combined: Member[] = []
+  for (const h of headers) {
+    const entry = _clientPackCache.get(`${workspaceId}::${h.key}`)
+    if (entry) {
+      for (const m of entry.members) combined.push(m)
+    }
+  }
+  return combined
 }
 
 // ---------------------------------------------------------------------------
-// Row number generation (per-subfolder sequence)
+// Row number & display order generation
 // ---------------------------------------------------------------------------
 
-/**
- * Get the next available row number for a given folder + subfolder combination.
- * Row numbers are per-subfolder: Class 8 → 1,2,3; Class 9 → 1,2,3 etc.
- * When subfolderId is null, numbers are scoped to root-level members of the folder.
- */
 export async function getNextRowNumber(
   workspaceId: string,
   folderId: string,
   subfolderId: string | null,
 ): Promise<number> {
-  const constraints = [
-    where('folderId', '==', folderId),
-    orderBy('rowNumber', 'desc'),
-    limit(1),
-  ]
-  if (subfolderId) {
-    constraints.splice(1, 0, where('subfolderId', '==', subfolderId))
-  } else {
-    constraints.splice(1, 0, where('subfolderId', '==', null))
-  }
-  const q = query(membersCol(workspaceId), ...constraints)
-  const snap = await getDocs(q)
-  if (snap.empty) return 1
-  const maxRow = snap.docs[0].data().rowNumber
-  return (typeof maxRow === 'number' ? maxRow : 0) + 1
+  const res = await dataApiGet<{ nextRowNumber: number }>('members/next-row', {
+    workspaceId,
+    folderId,
+    subfolderId: subfolderId ?? '',
+  })
+  return res.nextRowNumber
 }
 
-/**
- * Get the next available displayOrder for a given folder.
- * displayOrder is folder-wide (not per-subfolder) and preserves the
- * sequence of rows from imported Excel files.
- */
 export async function getNextDisplayOrder(
   workspaceId: string,
   folderId: string,
 ): Promise<number> {
-  const q = query(
-    membersCol(workspaceId),
-    where('folderId', '==', folderId),
-    orderBy('displayOrder', 'desc'),
-    limit(1),
-  )
-  const snap = await getDocs(q)
-  if (snap.empty) return 1
-  const maxOrder = snap.docs[0].data().displayOrder
-  return (typeof maxOrder === 'number' ? maxOrder : 0) + 1
+  const res = await dataApiGet<{ nextDisplayOrder: number }>('members/next-order', {
+    workspaceId,
+    folderId,
+  })
+  return res.nextDisplayOrder
 }
 
 // ---------------------------------------------------------------------------
@@ -132,13 +126,16 @@ export async function createMember(
   workspaceId: string,
   data: Omit<MemberInput, 'workspaceId'>,
 ): Promise<string> {
-  const ref = await addDoc(membersCol(workspaceId), {
-    ...data,
+  const res = await dataApiPost<{ id: string }>('members/create', {
     workspaceId,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+    data,
   })
-  return ref.id
+  notifyDataTopics(
+    `members:${workspaceId}:${data.folderId}`,
+    `members-all:${workspaceId}`,
+    `folders:${workspaceId}`,
+  )
+  return res.id
 }
 
 export async function updateMember(
@@ -146,33 +143,48 @@ export async function updateMember(
   memberId: string,
   data: Partial<Omit<MemberInput, 'workspaceId'>>,
 ): Promise<void> {
-  await updateDoc(memberDoc(workspaceId, memberId), {
-    ...data,
-    updatedAt: serverTimestamp(),
+  await dataApiPost('members/update', {
+    workspaceId,
+    memberId,
+    data,
   })
+  const topics = [`members-all:${workspaceId}`, `members-ws:${workspaceId}`]
+  if (data.folderId) topics.push(`members:${workspaceId}:${data.folderId}`)
+  notifyDataTopics(...topics)
 }
 
 export async function deleteMember(
   workspaceId: string,
   memberId: string,
 ): Promise<void> {
-  await deleteDoc(memberDoc(workspaceId, memberId))
+  await dataApiPost('members/delete', {
+    workspaceId,
+    memberId,
+  })
+  notifyDataTopics(
+    `members-ws:${workspaceId}`,
+    `members-all:${workspaceId}`,
+    `folders:${workspaceId}`,
+  )
 }
 
 // ---------------------------------------------------------------------------
-// Batch operations
+// Batch operations (chunked <= 1,500 rows per HTTP request -> < 1.5 MB on Vercel)
 // ---------------------------------------------------------------------------
 
 export async function deleteMembers(
   workspaceId: string,
   memberIds: string[],
 ): Promise<void> {
-  const db = getDb()
-  const batch = writeBatch(db)
-  for (const id of memberIds) {
-    batch.delete(memberDoc(workspaceId, id))
-  }
-  await batch.commit()
+  await dataApiPost('members/delete-many', {
+    workspaceId,
+    memberIds,
+  })
+  notifyDataTopics(
+    `members-ws:${workspaceId}`,
+    `members-all:${workspaceId}`,
+    `folders:${workspaceId}`,
+  )
 }
 
 export async function moveMembers(
@@ -181,48 +193,51 @@ export async function moveMembers(
   targetFolderId: string,
   targetSubfolderId: string | null = null,
 ): Promise<void> {
-  const db = getDb()
-  const batch = writeBatch(db)
-  for (const id of memberIds) {
-    batch.update(memberDoc(workspaceId, id), {
-      folderId: targetFolderId,
-      subfolderId: targetSubfolderId,
-      updatedAt: serverTimestamp(),
-    })
-  }
-  await batch.commit()
+  await dataApiPost('members/move', {
+    workspaceId,
+    memberIds,
+    targetFolderId,
+    targetSubfolderId,
+  })
+  notifyDataTopics(
+    `members:${workspaceId}:${targetFolderId}`,
+    `members-ws:${workspaceId}`,
+    `members-all:${workspaceId}`,
+    `folders:${workspaceId}`,
+  )
 }
 
 export async function createManyMembers(
   workspaceId: string,
   members: Omit<MemberInput, 'workspaceId'>[],
 ): Promise<number> {
-  const db = getDb()
-  // Firestore batches are limited to 500 operations
-  const BATCH_SIZE = 450
-  let created = 0
+  if (members.length === 0) return 0
 
-  for (let i = 0; i < members.length; i += BATCH_SIZE) {
-    const chunk = members.slice(i, i + BATCH_SIZE)
-    const batch = writeBatch(db)
-    for (const m of chunk) {
-      const ref = doc(membersCol(workspaceId))
-      batch.set(ref, {
-        ...m,
-        workspaceId,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      })
-    }
-    await batch.commit()
-    created += chunk.length
+  const CHUNK_SIZE = 1500
+  let totalCreated = 0
+  const touchedFolders = new Set<string>()
+
+  for (let i = 0; i < members.length; i += CHUNK_SIZE) {
+    const chunk = members.slice(i, i + CHUNK_SIZE)
+    for (const m of chunk) touchedFolders.add(m.folderId)
+    const res = await dataApiPost<{ created: number }>('members/create-many', {
+      workspaceId,
+      members: chunk,
+    })
+    totalCreated += res.created
   }
 
-  return created
+  notifyDataTopics(
+    ...[...touchedFolders].map((fid) => `members:${workspaceId}:${fid}`),
+    `members-ws:${workspaceId}`,
+    `members-all:${workspaceId}`,
+    `folders:${workspaceId}`,
+  )
+  return totalCreated
 }
 
 // ---------------------------------------------------------------------------
-// Real-time subscriptions
+// Subscriptions & Queries (Pack-by-Pack + Version-Diff Polling)
 // ---------------------------------------------------------------------------
 
 export function subscribeMembers(
@@ -230,16 +245,12 @@ export function subscribeMembers(
   folderId: string,
   onChange: (members: Member[]) => void,
   onError?: (error: Error) => void,
+  subfolderId?: string | null,
 ): Unsubscribe {
-  const q = query(membersCol(workspaceId), where('folderId', '==', folderId))
-  return onSnapshot(
-    q,
-    (snap) => {
-      const members = snap.docs
-        .map(mapMember)
-        .filter((m): m is Member => m !== null)
-      onChange(members)
-    },
+  return createDataSubscription(
+    [`members:${workspaceId}:${folderId}`, `members-ws:${workspaceId}`],
+    () => fetchMembersPackByPack(workspaceId, folderId, subfolderId),
+    onChange,
     onError,
   )
 }
@@ -249,14 +260,10 @@ export function subscribeAllMembers(
   onChange: (members: Member[]) => void,
   onError?: (error: Error) => void,
 ): Unsubscribe {
-  return onSnapshot(
-    membersCol(workspaceId),
-    (snap) => {
-      const members = snap.docs
-        .map(mapMember)
-        .filter((m): m is Member => m !== null)
-      onChange(members)
-    },
+  return createDataSubscription(
+    [`members-all:${workspaceId}`, `members-ws:${workspaceId}`],
+    () => fetchMembersPackByPack(workspaceId, null),
+    onChange,
     onError,
   )
 }
@@ -264,8 +271,7 @@ export function subscribeAllMembers(
 export async function getMembersInFolder(
   workspaceId: string,
   folderId: string,
+  subfolderId?: string | null,
 ): Promise<Member[]> {
-  const q = query(membersCol(workspaceId), where('folderId', '==', folderId))
-  const snap = await getDocs(q)
-  return snap.docs.map(mapMember).filter((m): m is Member => m !== null)
+  return fetchMembersPackByPack(workspaceId, folderId, subfolderId)
 }

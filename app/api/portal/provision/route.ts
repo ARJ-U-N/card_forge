@@ -1,22 +1,19 @@
 /**
  * POST /api/portal/provision
  *
- * Server-side endpoint that provisions a portal user in Firebase Auth.
- *
- * 1. Looks up the portal by token (Admin Firestore)
- * 2. Verifies the portal is enabled
- * 3. Verifies the email matches portal.collaboratorEmail
- * 4. Creates or retrieves a Firebase Auth user for this email
- * 5. Creates or updates the Firestore user doc (role: 'portal')
- * 6. Adds the user to workspace memberIds if not already present
- * 7. Returns a custom token for client-side signInWithCustomToken
+ * Server-side endpoint that provisions a portal user in Firebase Auth
+ * using Google Drive packs (`global-index.json` + workspace `index.json`)
+ * — ZERO Firestore reads or writes.
  */
-
 import { NextResponse, type NextRequest } from 'next/server'
-import { getAdminApp, getAdminFirestore } from '@/lib/firebase/admin'
+import { getAdminApp } from '@/lib/firebase/admin'
 import { getAuth } from 'firebase-admin/auth'
-import { FieldValue } from 'firebase-admin/firestore'
-import { COLLECTIONS } from '@/lib/models/types'
+import {
+  mutateGlobalIndex,
+  readGlobalIndex,
+  readWorkspaceIndex,
+} from '@/lib/drive-store/pack-store'
+import { getWorkspaceId, isOwnerUid } from '@/lib/auth/server-auth'
 
 export async function POST(request: NextRequest) {
   try {
@@ -35,23 +32,18 @@ export async function POST(request: NextRequest) {
 
     const normalizedEmail = email.trim().toLowerCase()
 
-    // 1. Look up portal by token
-    const db = getAdminFirestore()
-    const portalSnap = await db
-      .collection(COLLECTIONS.portals)
-      .where('portalToken', '==', portalToken)
-      .limit(1)
-      .get()
-
-    if (portalSnap.empty) {
-      return NextResponse.json(
-        { error: 'Invalid portal link.' },
-        { status: 404 },
-      )
+    // 1. Look up portal by token in Drive global-index.json
+    const globalIdx = await readGlobalIndex()
+    const portalRef = globalIdx.portalTokens[portalToken]
+    if (!portalRef) {
+      return NextResponse.json({ error: 'Invalid portal link.' }, { status: 404 })
     }
 
-    const portalDoc = portalSnap.docs[0]
-    const portal = portalDoc.data()
+    const wsIdx = await readWorkspaceIndex(portalRef.workspaceId)
+    const portal = wsIdx.portals[portalRef.folderId]
+    if (!portal) {
+      return NextResponse.json({ error: 'Invalid portal link.' }, { status: 404 })
+    }
 
     // 2. Check portal is enabled
     if (!portal.enabled) {
@@ -77,11 +69,15 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    const workspaceId = portal.workspaceId as string
-    const folderId = portal.folderId as string
-    const folderName = portal.folderName as string
+    const { workspaceId, folderId, folderName } = portal
 
-    // 4. Create or retrieve Firebase Auth user
+    // Portals can only be issued for the single configured workspace, and only
+    // for records created by the owner via the owner-only portals API.
+    if (workspaceId !== getWorkspaceId() || portalRef.workspaceId !== workspaceId) {
+      return NextResponse.json({ error: 'Invalid portal link.' }, { status: 404 })
+    }
+
+    // 4. Create or retrieve Firebase Auth user (Firebase Auth only!)
     const adminAuth = getAuth(getAdminApp())
     let uid: string
 
@@ -89,7 +85,6 @@ export async function POST(request: NextRequest) {
       const existingUser = await adminAuth.getUserByEmail(normalizedEmail)
       uid = existingUser.uid
     } catch {
-      // User doesn't exist, create one
       const newUser = await adminAuth.createUser({
         email: normalizedEmail,
         displayName: `${folderName} Admin`,
@@ -97,44 +92,43 @@ export async function POST(request: NextRequest) {
       uid = newUser.uid
     }
 
-    // 5. Create or update Firestore user doc
-    const userRef = db.collection(COLLECTIONS.users).doc(uid)
-    const userSnap = await userRef.get()
+    // Never mint portal credentials for the owner account (prevents a portal
+    // link configured with the owner's email from issuing owner-UID tokens).
+    if (isOwnerUid(uid)) {
+      return NextResponse.json(
+        { error: 'This email cannot be used as a portal collaborator.' },
+        { status: 403 },
+      )
+    }
 
-    if (!userSnap.exists) {
-      await userRef.set({
+    // 5. Record portal user in Drive global-index.json
+    const now = new Date().toISOString()
+    await mutateGlobalIndex((idx) => {
+      const existing = idx.users[uid]
+      idx.users[uid] = {
+        id: uid,
         email: normalizedEmail,
         authUid: uid,
         workspaceId,
         role: 'portal',
         portalFolderId: folderId,
-        profile: {
+        profile: existing?.profile ?? {
           displayName: `${folderName} Admin`,
           photoURL: null,
           jobTitle: null,
           phone: null,
         },
-        createdAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      })
-    } else {
-      // Update portal fields if they changed
-      await userRef.update({
-        workspaceId,
-        role: 'portal',
-        portalFolderId: folderId,
-        updatedAt: FieldValue.serverTimestamp(),
-      })
-    }
-
-    // 6. Add to workspace memberIds if not present
-    const workspaceRef = db.collection(COLLECTIONS.workspaces).doc(workspaceId)
-    await workspaceRef.update({
-      memberIds: FieldValue.arrayUnion(uid),
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      }
+      if (idx.workspaces[workspaceId] && !idx.workspaces[workspaceId].memberIds.includes(uid)) {
+        idx.workspaces[workspaceId].memberIds.push(uid)
+      }
     })
 
-    // 7. Generate custom token
+    // 6. Generate custom Firebase Auth token (carries workspaceId + portalFolderId claims)
     const customToken = await adminAuth.createCustomToken(uid, {
+      workspaceId,
       portalFolderId: folderId,
       role: 'portal',
     })

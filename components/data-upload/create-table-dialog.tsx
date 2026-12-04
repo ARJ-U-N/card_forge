@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { CameraIcon, PlusIcon, Trash2Icon, TableIcon, UserIcon, BarcodeIcon, QrCodeIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
@@ -52,13 +52,16 @@ export function CreateTableDialog({
   )
   const [saving, setSaving] = useState(false)
 
-  // Reset when dialog opens
+  // Sync form state from saved folder config whenever the dialog opens
+  // (controlled `open={true}` from parent does not fire Base UI Dialog `onOpenChange(true)`).
+  useEffect(() => {
+    if (!open) return
+    setColumns(existingColumns?.length ? [...existingColumns] : [''])
+    setColumnTypes(existingColumnTypes ? { ...existingColumnTypes } : {})
+    setColumnRoles(existingColumnRoles ? JSON.parse(JSON.stringify(existingColumnRoles)) : {})
+  }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
+
   const handleOpenChange = (v: boolean) => {
-    if (v) {
-      setColumns(existingColumns?.length ? [...existingColumns] : [''])
-      setColumnTypes(existingColumnTypes ? { ...existingColumnTypes } : {})
-      setColumnRoles(existingColumnRoles ? JSON.parse(JSON.stringify(existingColumnRoles)) : {})
-    }
     onOpenChange(v)
   }
 
@@ -67,46 +70,55 @@ export function CreateTableDialog({
   }
 
   const removeColumn = (index: number) => {
-    const colName = columns[index]
+    const colTrimmed = columns[index]?.trim()
+    const stillUsedElsewhere = colTrimmed
+      ? columns.some((c, i) => i !== index && c.trim() === colTrimmed)
+      : false
     setColumns((prev) => prev.filter((_, i) => i !== index))
-    if (colName) {
+    if (colTrimmed && !stillUsedElsewhere) {
       setColumnTypes((prev) => {
         const next = { ...prev }
-        delete next[colName]
+        delete next[colTrimmed]
         return next
       })
       setColumnRoles((prev) => {
         const next = { ...prev }
-        delete next[colName]
+        delete next[colTrimmed]
         return next
       })
     }
   }
 
   const updateColumn = (index: number, value: string) => {
-    const oldName = columns[index]
+    const oldTrimmed = (columns[index] ?? '').trim()
+    const newTrimmed = value.trim()
+    const oldStillUsedElsewhere = oldTrimmed
+      ? columns.some((c, i) => i !== index && c.trim() === oldTrimmed)
+      : false
+
     setColumns((prev) => {
       const next = [...prev]
       next[index] = value
       return next
     })
-    // Transfer the type and roles if the column name changed
-    if (oldName && oldName !== value) {
+
+    // Transfer the type and roles using trimmed keys so leading/trailing spaces never drop options
+    if (oldTrimmed && oldTrimmed !== newTrimmed) {
       setColumnTypes((prev) => {
         const next = { ...prev }
-        const oldType = next[oldName]
-        delete next[oldName]
-        if (value.trim() && oldType) {
-          next[value] = oldType
+        const oldType = next[oldTrimmed]
+        if (!oldStillUsedElsewhere) delete next[oldTrimmed]
+        if (newTrimmed && oldType) {
+          next[newTrimmed] = oldType
         }
         return next
       })
       setColumnRoles((prev) => {
         const next = { ...prev }
-        const oldRoles = next[oldName]
-        delete next[oldName]
-        if (value.trim() && oldRoles) {
-          next[value] = oldRoles
+        const oldRoles = next[oldTrimmed]
+        if (!oldStillUsedElsewhere) delete next[oldTrimmed]
+        if (newTrimmed && oldRoles) {
+          next[newTrimmed] = oldRoles
         }
         return next
       })
@@ -205,7 +217,7 @@ export function CreateTableDialog({
         cleaned,
         false,
         cleanedTypes,
-        Object.keys(cleanedRoles).length > 0 ? cleanedRoles : undefined,
+        cleanedRoles,
       )
       toast.success(
         isEdit

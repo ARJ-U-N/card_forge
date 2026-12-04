@@ -1,44 +1,62 @@
 /**
- * GET /api/drive/auth/connect
+ * POST /api/drive/auth/connect
  *
- * Redirects the print shop owner to Google's OAuth consent screen.
- * Only the owner should visit this URL (it's a one-time setup).
+ * Owner-only. Requires `Authorization: Bearer <Firebase ID token>` for the UID
+ * configured in `CARDFORGE_OWNER_UID` (no Drive data is read, so this works
+ * even when Drive is disconnected).
  *
- * Includes a random `state` parameter for CSRF protection.
- * The callback route validates this state before exchanging codes.
+ * Returns `{ authUrl }` and sets a signed, short-lived HTTP-only state cookie
+ * bound to the owner UID (zero Firestore reads/writes). The client then
+ * navigates to `authUrl`.
  */
-import { NextResponse } from 'next/server'
+import { NextResponse, type NextRequest } from 'next/server'
 import { randomBytes } from 'crypto'
-import { createOAuth2Client } from '@/lib/firebase/drive-credentials'
-import { getAdminFirestore } from '@/lib/firebase/admin'
+import {
+  createOAuth2Client,
+  DRIVE_OAUTH_COOKIE,
+  signOAuthState,
+} from '@/lib/firebase/drive-credentials'
+import { requireOwnerCaller } from '@/lib/auth/server-auth'
 
-export async function GET() {
-  try {
-    const oauth2 = createOAuth2Client()
+  export const dynamic = 'force-dynamic'
 
-    // Generate a random state token for CSRF protection
-    const state = randomBytes(32).toString('hex')
+  export async function POST(request: NextRequest) {
+    const { caller, denied } = await requireOwnerCaller(request)
+    if (denied) return denied
 
-    // Store the state temporarily in Firestore (expires in 10 minutes)
-    const db = getAdminFirestore()
-    await db.doc('system/driveOAuthState').set({
-      state,
-      createdAt: Date.now(),
-      expiresAt: Date.now() + 10 * 60 * 1000,
-    })
+    try {
+      const oauth2 = createOAuth2Client()
 
-    const authUrl = oauth2.generateAuthUrl({
-      access_type: 'offline',
-      prompt: 'select_account consent',
-      scope: ['https://www.googleapis.com/auth/drive.file'],
-      state,
-    })
+      const state = randomBytes(32).toString('hex')
+      const expiresAt = Date.now() + 10 * 60 * 1000
+      const signedCookieValue = signOAuthState(state, expiresAt, caller.uid)
 
-    return NextResponse.redirect(authUrl)
-  } catch (error) {
+      const authUrl = oauth2.generateAuthUrl({
+        access_type: 'offline',
+        prompt: 'select_account consent',
+        scope: ['https://www.googleapis.com/auth/drive.file'],
+        state,
+      })
+
+      const response = NextResponse.json({ authUrl })
+      response.cookies.set(DRIVE_OAUTH_COOKIE, signedCookieValue, {
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: process.env.NODE_ENV === 'production',
+        path: '/',
+        maxAge: 10 * 60,
+      })
+      return response
+    } catch (error) {
+      console.error('[drive/auth/connect]', error)
+      return NextResponse.json({ error: 'Failed to initiate Google Drive authorization.' }, { status: 500 })
+    }
+  }
+
+  /** Unauthenticated browser navigation is no longer allowed to start the OAuth flow. */
+  export async function GET() {
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to initiate OAuth' },
-      { status: 500 },
+      { error: 'Use the "Connect Google Drive" button in Workspace settings (owner only).' },
+      { status: 405 },
     )
   }
-}

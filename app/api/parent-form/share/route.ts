@@ -1,17 +1,27 @@
 /**
- * POST /api/parent-form/share
+ * POST / PATCH /api/parent-form/share
  *
- * Authenticated endpoint. Creates or retrieves a parent share link
- * for a subfolder, using Admin Firestore to bypass security rules.
+ * Creates, retrieves, or updates a parent share link for a subfolder
+ * using Google Drive packs — ZERO Firestore usage.
  */
-
 import { NextResponse, type NextRequest } from 'next/server'
-import { getAdminFirestore } from '@/lib/firebase/admin'
-import { COLLECTIONS } from '@/lib/models/types'
 import { generatePortalToken } from '@/lib/firebase/portal-repository'
-import { FieldValue } from 'firebase-admin/firestore'
+import type { ParentShare } from '@/lib/models/types'
+import {
+  listWorkspaceDesigns,
+  mutateGlobalIndex,
+  mutateWorkspaceIndex,
+  readGlobalIndex,
+  readWorkspaceIndex,
+} from '@/lib/drive-store/pack-store'
+import { resolveCaller } from '@/lib/auth/server-auth'
 
 export async function POST(request: NextRequest) {
+  // In-app only (owner, or portal collaborator for their own college folder).
+  const auth = await resolveCaller(request)
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error, code: auth.code }, { status: auth.status })
+  }
   try {
     const body = await request.json()
     const { workspaceId, folderId, subfolderId, folderName, subfolderName } = body as {
@@ -29,65 +39,37 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    const db = getAdminFirestore()
+    const [wsIdx, designs] = await Promise.all([
+      readWorkspaceIndex(workspaceId),
+      listWorkspaceDesigns(workspaceId),
+    ])
 
-    // Check if a design exists for this main folder
-    const designSnap = await db
-      .collection(COLLECTIONS.workspaces)
-      .doc(workspaceId)
-      .collection(COLLECTIONS.designs)
-      .where('folderId', '==', folderId)
-      .orderBy('updatedAt', 'desc')
-      .limit(1)
-      .get()
-    const hasDesign = !designSnap.empty
+    if (
+      workspaceId !== auth.caller.workspaceId ||
+      (auth.caller.role === 'portal' && folderId !== auth.caller.portalFolderId) ||
+      (auth.caller.role === 'portal' && !wsIdx.portals[folderId]?.enabled) ||
+      wsIdx.folders[subfolderId]?.parentFolderId !== folderId
+    ) {
+      return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+    }
 
-    // Check if the main folder has a table
-    const folderSnap = await db
-      .collection(COLLECTIONS.workspaces)
-      .doc(workspaceId)
-      .collection(COLLECTIONS.folders)
-      .doc(folderId)
-      .get()
-    const folderData = folderSnap.data()
-    const hasTable = Array.isArray(folderData?.tableColumns) && folderData.tableColumns.length > 0
+    const hasDesign = designs.some((d) => d.folderId === folderId)
+    const folderData = wsIdx.folders[folderId]
+    const hasTable =
+      Array.isArray(folderData?.tableColumns) && folderData.tableColumns.length > 0
 
-    const ref = db.collection(COLLECTIONS.parentShares).doc(subfolderId)
-    const snap = await ref.get()
-
-    if (snap.exists) {
-      const data = snap.data()!
+    if (wsIdx.parentShares[subfolderId]) {
+      const data = wsIdx.parentShares[subfolderId]
       return NextResponse.json({
-        id: snap.id,
-        workspaceId: data.workspaceId ?? '',
-        folderId: data.folderId ?? '',
-        subfolderId: data.subfolderId ?? '',
-        folderName: data.folderName ?? '',
-        subfolderName: data.subfolderName ?? '',
-        shareToken: data.shareToken ?? '',
-        enabled: data.enabled ?? true,
+        ...data,
         hasDesign,
         hasTable,
       })
     }
 
-    // Create new share
     const token = generatePortalToken()
-    const newData = {
-      workspaceId,
-      folderId,
-      subfolderId,
-      folderName: folderName ?? '',
-      subfolderName: subfolderName ?? '',
-      shareToken: token,
-      enabled: true,
-      createdAt: FieldValue.serverTimestamp(),
-      updatedAt: FieldValue.serverTimestamp(),
-    }
-
-    await ref.set(newData)
-
-    return NextResponse.json({
+    const now = new Date().toISOString()
+    const created: ParentShare = {
       id: subfolderId,
       workspaceId,
       folderId,
@@ -96,6 +78,23 @@ export async function POST(request: NextRequest) {
       subfolderName: subfolderName ?? '',
       shareToken: token,
       enabled: true,
+      createdAt: now,
+      updatedAt: now,
+    }
+
+    const saved = await mutateWorkspaceIndex(workspaceId, (idx) => {
+      if (idx.parentShares[subfolderId]) return idx.parentShares[subfolderId]
+      idx.parentShares[subfolderId] = created
+      return created
+    })
+
+    await mutateGlobalIndex((gi) => {
+      gi.shareSubfolders[subfolderId] = workspaceId
+      gi.shareTokens[saved.shareToken] = { workspaceId, folderId, subfolderId }
+    })
+
+    return NextResponse.json({
+      ...saved,
       hasDesign,
       hasTable,
     })
@@ -105,12 +104,11 @@ export async function POST(request: NextRequest) {
   }
 }
 
-/**
- * PATCH /api/parent-form/share
- *
- * Update parent share settings (enable/disable).
- */
 export async function PATCH(request: NextRequest) {
+  const auth = await resolveCaller(request)
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error, code: auth.code }, { status: auth.status })
+  }
   try {
     const body = await request.json()
     const { subfolderId, enabled } = body as {
@@ -125,10 +123,31 @@ export async function PATCH(request: NextRequest) {
       )
     }
 
-    const db = getAdminFirestore()
-    await db.collection(COLLECTIONS.parentShares).doc(subfolderId).update({
-      enabled,
-      updatedAt: FieldValue.serverTimestamp(),
+    const gIdx = await readGlobalIndex()
+    const wsId = gIdx.shareSubfolders[subfolderId]
+    if (!wsId) {
+      return NextResponse.json({ error: 'Share not found.' }, { status: 404 })
+    }
+    if (wsId !== auth.caller.workspaceId) {
+      return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+    }
+    if (auth.caller.role === 'portal') {
+      const portalWs = await readWorkspaceIndex(wsId)
+      const share = portalWs.parentShares[subfolderId]
+      if (
+        !share ||
+        share.folderId !== auth.caller.portalFolderId ||
+        !portalWs.portals[share.folderId]?.enabled
+      ) {
+        return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+      }
+    }
+
+    await mutateWorkspaceIndex(wsId, (idx) => {
+      if (idx.parentShares[subfolderId]) {
+        idx.parentShares[subfolderId].enabled = enabled
+        idx.parentShares[subfolderId].updatedAt = new Date().toISOString()
+      }
     })
 
     return NextResponse.json({ success: true })

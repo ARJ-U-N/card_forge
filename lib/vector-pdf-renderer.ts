@@ -33,12 +33,10 @@ import {
 } from '@/lib/print-layout'
 import type { RenderedCard } from '@/lib/card-renderer'
 import {
-  BARCODE_MARGIN_PX,
-  BARCODE_BAR_WIDTH,
   BARCODE_NAME_BG_HEIGHT_MM,
   BARCODE_LABEL_FONT_SIZE_PT,
-  PX_PER_MM as BARCODE_PX_PER_MM,
-  barcodeBarHeight,
+  encodeBarcodeModules,
+  computeBarcodeGeometry,
 } from '@/lib/barcode-layout'
 
 // ---------------------------------------------------------------------------
@@ -323,64 +321,16 @@ async function getCode128Bars(
   text: string,
   totalWidth: number,
   totalHeight: number,
+  format = 'CODE128',
 ): Promise<BarcodeBarResult> {
-  try {
-    const JsBarcode = await import('jsbarcode')
-    // Render to a temporary canvas to extract encoding
-    const canvas = document.createElement('canvas')
-    // Convert mm dimensions to pixel-equivalent so JsBarcode produces
-    // the same proportions as Designer/card-renderer (which work in px).
-    const heightPx = totalHeight * BARCODE_PX_PER_MM
-    JsBarcode.default(canvas, text || '0000', {
-      format: 'CODE128',
-      width: BARCODE_BAR_WIDTH,
-      height: barcodeBarHeight(heightPx),
-      displayValue: false,
-      margin: BARCODE_MARGIN_PX,
-    })
-
-    // Extract bar data from canvas pixel analysis
-    const ctx = canvas.getContext('2d')!
-    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height)
-    const bars: BarcodeBar[] = []
-
-    // JsBarcode margin adds BARCODE_MARGIN_PX white margin on all sides.
-    // Canvas height = totalHeight + 4, so the vertical margin fraction is:
-    const verticalMarginFraction = 2 / canvas.height
-    // Actual bar height in the scaled output
-    const barVisualHeight = totalHeight * (1 - 2 * verticalMarginFraction)
-
-    // Scan the MIDDLE row of the canvas to find bars.
-    // y=0 is in the top margin and would find no dark pixels.
-    const scanY = Math.floor(canvas.height / 2)
-    let inBar = false
-    let barStart = 0
-
-    for (let x = 0; x < canvas.width; x++) {
-      // Check if pixel column is dark (black bar) at the scan row
-      const idx = (scanY * canvas.width + x) * 4
-      const isDark = imageData.data[idx] < 128
-      if (isDark && !inBar) {
-        inBar = true
-        barStart = x
-      } else if (!isDark && inBar) {
-        inBar = false
-        // Scale x positions to totalWidth (margin included in canvas.width)
-        const scaledX = (barStart / canvas.width) * totalWidth
-        const scaledW = ((x - barStart) / canvas.width) * totalWidth
-        bars.push({ x: scaledX, width: scaledW, height: barVisualHeight })
-      }
-    }
-    // Handle bar at end
-    if (inBar) {
-      const scaledX = (barStart / canvas.width) * totalWidth
-      const scaledW = ((canvas.width - barStart) / canvas.width) * totalWidth
-      bars.push({ x: scaledX, width: scaledW, height: barVisualHeight })
-    }
-
-    return { bars, verticalMarginFraction }
-  } catch {
-    return { bars: [], verticalMarginFraction: 0 }
+  // Shared barcode geometry: same encoding, module width, quiet zones and
+  // vertical margins as the Designer preview and the raster card renderer.
+  const modules = await encodeBarcodeModules(text, format)
+  if (!modules) return { bars: [], verticalMarginFraction: 0 }
+  const geo = computeBarcodeGeometry(modules, totalWidth, totalHeight)
+  return {
+    bars: geo.bars.map((b) => ({ x: b.x, width: b.width, height: geo.barHeight })),
+    verticalMarginFraction: geo.barTop / totalHeight,
   }
 }
 
@@ -894,8 +844,9 @@ async function renderVectorImage(
   if (el.props.barcode) {
     const fieldName = (el.props.fieldName as string) ?? 'employeeId'
     const bcText = resolveDynamicText(member, fieldName)
+    const format = (el.props.barcodeFormat as string) ?? 'CODE128'
     // fieldName IS the table column heading for table-based designs
-    await renderVectorBarcode(pdf, bcText, xMm, yMm, wMm, hMm, !!el.props.needName, fieldName)
+    await renderVectorBarcode(pdf, bcText, xMm, yMm, wMm, hMm, !!el.props.needName, fieldName, format)
     return
   }
 
@@ -1154,6 +1105,7 @@ async function renderVectorBarcode(
   hMm: number,
   needName = false,
   label = '',
+  format = 'CODE128',
 ) {
   // White background — covers the full element area
   pdf.setFillColor(255, 255, 255)
@@ -1161,11 +1113,10 @@ async function renderVectorBarcode(
 
   // Get barcode bars with margin metrics matching JsBarcode margin:2.
   // The barcode geometry is identical whether needName is ON or OFF.
-  const result = await getCode128Bars(text, wMm, hMm)
+  const result = await getCode128Bars(text, wMm, hMm, format)
   if (result.bars.length === 0) return
 
-  // Offset bars vertically by the top margin so bars don't start at the
-  // element edge — matching the margin:2 behavior in the Designer.
+  // Bars span the full width and keep the Designer's top/bottom margin.
   const topMarginMm = hMm * result.verticalMarginFraction
 
   // Draw each bar as a vector rectangle

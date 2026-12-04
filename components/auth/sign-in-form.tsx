@@ -162,13 +162,7 @@ export function SignInForm() {
         </Button>
 
         <FieldDescription className="text-center">
-          New to CardForge?{' '}
-          <Link
-            href="/create-account"
-            className="font-medium text-foreground underline underline-offset-4"
-          >
-            Create an account
-          </Link>
+          Need access? Ask the workspace owner.
         </FieldDescription>
       </form>
     </div>

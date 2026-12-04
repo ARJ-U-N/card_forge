@@ -34,6 +34,16 @@ export async function GET(
 
     const mimeType = meta.data.mimeType ?? 'application/octet-stream'
 
+    // Media only: never stream CardForge data packs (JSON) or Drive folders through
+    // this cookie-less <img>/canvas proxy, even if a file ID is known.
+    if (
+      mimeType === 'application/json' ||
+      mimeType.startsWith('application/vnd.google-apps.') ||
+      (meta.data.name ?? '').toLowerCase().endsWith('.json')
+    ) {
+      return NextResponse.json({ error: 'File not found' }, { status: 404 })
+    }
+
     // Download file content
     const response = await drive.files.get(
       { fileId, alt: 'media' },

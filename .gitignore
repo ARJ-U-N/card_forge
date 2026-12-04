@@ -11,6 +11,7 @@ __v0_jsx-dev-runtime.ts
 .env
 .env.*
 !.env.example
+.drive-credentials.json
 
 # Common ignores
 node_modules

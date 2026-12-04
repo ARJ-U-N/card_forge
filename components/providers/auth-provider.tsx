@@ -11,21 +11,20 @@ import {
 import {
   browserLocalPersistence,
   browserSessionPersistence,
-  createUserWithEmailAndPassword,
   onAuthStateChanged,
   sendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
   signOut as firebaseSignOut,
-  updateProfile,
   type User as FirebaseUser,
 } from 'firebase/auth'
 import { getFirebaseAuth } from '@/lib/firebase/client'
 import { isFirebaseConfigured } from '@/lib/firebase/config'
 import {
-  provisionUserAndWorkspace,
+  getAuthMe,
   subscribeToUser,
   subscribeToWorkspace,
+  type AuthMe,
 } from '@/lib/firebase/repositories'
 import {
   clearSessionCookie,
@@ -35,12 +34,19 @@ import type { User, Workspace } from '@/lib/models/types'
 
 export type AuthStatus = 'loading' | 'authenticated' | 'unauthenticated'
 
+/**
+ * Server-side authorization result for the signed-in Firebase user, from
+ * `/api/auth/me` (Firebase token + server env / portal claims only — never Drive).
+ */
+export type AccessState = 'pending' | 'authorized' | 'not-authorized' | 'error'
+
 interface AuthContextValue {
   status: AuthStatus
+  access: AccessState
   firebaseUser: FirebaseUser | null
   user: User | null
   workspace: Workspace | null
-  /** True while the user is signed in but Firestore docs are still loading. */
+  /** True while the user is signed in but the role/profile is still loading. */
   isProfileLoading: boolean
   isConfigured: boolean
   signIn: (input: {
@@ -48,14 +54,9 @@ interface AuthContextValue {
     password: string
     remember: boolean
   }) => Promise<void>
-  createAccount: (input: {
-    email: string
-    password: string
-    fullName: string
-    workspaceName: string
-  }) => Promise<void>
   resetPassword: (email: string) => Promise<void>
   signOut: () => Promise<void>
+  retryAccess: () => void
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null)
@@ -65,9 +66,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     isFirebaseConfigured ? 'loading' : 'unauthenticated',
   )
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null)
-  const [user, setUser] = useState<User | null>(null)
+  const [authMe, setAuthMe] = useState<AuthMe | null>(null)
+  const [access, setAccess] = useState<AccessState>('pending')
+  const [accessNonce, setAccessNonce] = useState(0)
+  const [profileUser, setProfileUser] = useState<User | null>(null)
   const [workspace, setWorkspace] = useState<Workspace | null>(null)
-  const [isProfileLoading, setIsProfileLoading] = useState(false)
 
   useEffect(() => {
     if (!isFirebaseConfigured) return
@@ -79,29 +82,81 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setStatus('authenticated')
       } else {
         clearSessionCookie()
-        setUser(null)
+        setAuthMe(null)
+        setAccess('pending')
+        setProfileUser(null)
         setWorkspace(null)
         setStatus('unauthenticated')
       }
     })
   }, [])
 
+  // 1. Role resolution — Firebase ID token + server env only (works with Drive disconnected).
   useEffect(() => {
     if (!firebaseUser) return
-    setIsProfileLoading(true)
+    let cancelled = false
+    setAccess('pending')
+    getAuthMe()
+      .then((result) => {
+        if (cancelled) return
+        if (result.ok) {
+          setAuthMe(result.me)
+          setAccess('authorized')
+        } else {
+          setAuthMe(null)
+          setAccess(result.status === 403 ? 'not-authorized' : 'error')
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setAccess('error')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [firebaseUser, accessNonce])
+
+  // 2. Profile details (Drive data) — best-effort; never decides the role.
+  useEffect(() => {
+    if (!firebaseUser || !authMe) {
+      setProfileUser(null)
+      return
+    }
     const unsubscribe = subscribeToUser(
       firebaseUser.uid,
-      (nextUser) => {
-        setUser(nextUser)
-        setIsProfileLoading(false)
-      },
-      (error) => {
-        console.error('[auth] user subscription failed', error)
-        setIsProfileLoading(false)
-      },
+      (nextUser) => setProfileUser(nextUser),
+      (error) => console.warn('[auth] profile load failed (role still from auth)', error),
     )
     return unsubscribe
-  }, [firebaseUser])
+  }, [firebaseUser, authMe])
+
+  const user = useMemo<User | null>(() => {
+    if (!firebaseUser || !authMe) return null
+    const now = new Date().toISOString()
+    const base: User = profileUser ?? {
+      id: authMe.uid,
+      email: authMe.email,
+      authUid: authMe.uid,
+      workspaceId: authMe.workspaceId,
+      role: authMe.role,
+      profile: {
+        displayName: firebaseUser.displayName || authMe.displayName,
+        photoURL: firebaseUser.photoURL ?? null,
+        jobTitle: null,
+        phone: null,
+      },
+      createdAt: now,
+      updatedAt: now,
+    }
+    // Authorization fields always come from the auth result, never from Drive data.
+    return {
+      ...base,
+      role: authMe.role,
+      workspaceId: authMe.workspaceId,
+      ...(authMe.portalFolderId ? { portalFolderId: authMe.portalFolderId } : {}),
+    }
+  }, [firebaseUser, authMe, profileUser])
+
+  const isProfileLoading = !!firebaseUser && access === 'pending'
 
   useEffect(() => {
     const workspaceId = user?.workspaceId
@@ -127,27 +182,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [],
   )
 
-  const createAccount = useCallback<AuthContextValue['createAccount']>(
-    async ({ email, password, fullName, workspaceName }) => {
-      const auth = getFirebaseAuth()
-      await setPersistence(auth, browserLocalPersistence)
-      const credential = await createUserWithEmailAndPassword(
-        auth,
-        email,
-        password,
-      )
-      await updateProfile(credential.user, { displayName: fullName })
-      await provisionUserAndWorkspace({
-        uid: credential.user.uid,
-        email,
-        displayName: fullName,
-        workspaceName,
-      })
-      setSessionCookie(true)
-    },
-    [],
-  )
-
   const resetPassword = useCallback(async (email: string) => {
     await sendPasswordResetEmail(getFirebaseAuth(), email)
   }, [])
@@ -157,29 +191,33 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     clearSessionCookie()
   }, [])
 
+  const retryAccess = useCallback(() => setAccessNonce((n) => n + 1), [])
+
   const value = useMemo<AuthContextValue>(
     () => ({
       status,
+      access,
       firebaseUser,
       user,
       workspace,
       isProfileLoading,
       isConfigured: isFirebaseConfigured,
       signIn,
-      createAccount,
       resetPassword,
       signOut,
+      retryAccess,
     }),
     [
       status,
+      access,
       firebaseUser,
       user,
       workspace,
       isProfileLoading,
       signIn,
-      createAccount,
       resetPassword,
       signOut,
+      retryAccess,
     ],
   )
 

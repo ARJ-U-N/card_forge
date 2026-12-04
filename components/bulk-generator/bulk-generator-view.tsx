@@ -41,7 +41,7 @@ import {
 import { useAuth } from '@/components/providers/auth-provider'
 import { usePortal } from '@/components/providers/portal-provider'
 import { subscribeFolders } from '@/lib/firebase/folder-repository'
-import { subscribeMembers, subscribeAllMembers } from '@/lib/firebase/member-repository'
+import { subscribeMembers } from '@/lib/firebase/member-repository'
 import { subscribeDesigns } from '@/lib/firebase/design-repository'
 import {
   renderCardsForMembers,
@@ -72,14 +72,17 @@ export function BulkGeneratorView() {
   const [folders, setFolders] = useState<Folder[]>([])
   const [designs, setDesigns] = useState<Design[]>([])
   const [members, setMembers] = useState<Member[]>([])
+  const [foldersLoaded, setFoldersLoaded] = useState(false)
   const [loadingData, setLoadingData] = useState(true)
+  const [loadingMembers, setLoadingMembers] = useState(false)
 
   // Selectors
-  // Portal users default to their folder; admins to __all__
+  // Portal users default to their assigned school; owners start unselected ("Select folder").
+  // Class selector always defaults to "" ("Select Class") so no member packs download until chosen.
   const [selectedFolderId, setSelectedFolderId] = useState<string>(
-    isPortalUser && portalFolderId ? portalFolderId : '__all__',
+    isPortalUser && portalFolderId ? portalFolderId : '',
   )
-  const [selectedSubfolderId, setSelectedSubfolderId] = useState<string>('__all__')
+  const [selectedSubfolderId, setSelectedSubfolderId] = useState<string>('')
   const [selectedDesignId, setSelectedDesignId] = useState<string>('')
 
   // Search & pagination
@@ -98,37 +101,45 @@ export function BulkGeneratorView() {
   const [abortController, setAbortController] = useState<AbortController | null>(null)
   const [failedCount, setFailedCount] = useState(0)
 
-  // ── Load data ─────────────────────────────────────────────────────────
+  // ── Load lightweight metadata only (folders & designs — 0 member packs) ──
   useEffect(() => {
     if (!workspaceId) return
+    setFoldersLoaded(false)
     setLoadingData(true)
     const unsubs = [
-      subscribeFolders(workspaceId, setFolders),
+      subscribeFolders(
+        workspaceId,
+        (nextFolders) => {
+          setFolders(nextFolders)
+          setFoldersLoaded(true)
+          setLoadingData(false)
+        },
+        () => {
+          setFoldersLoaded(true)
+          setLoadingData(false)
+        },
+      ),
       subscribeDesigns(workspaceId, (d) => {
         setDesigns(d)
-        if (d.length > 0 && !selectedDesignId) setSelectedDesignId(d[0].id)
+        setSelectedDesignId((prev) => prev || (d.length > 0 ? d[0].id : ''))
       }),
     ]
-    setLoadingData(false)
     return () => unsubs.forEach((u) => u())
   }, [workspaceId])
 
-  // Subscribe to members based on folder selection
+  // Ensure portal users have their assigned school preselected once auth hydrates
   useEffect(() => {
-    if (!workspaceId) return
-    const unsub =
-      selectedFolderId === '__all__'
-        ? subscribeAllMembers(workspaceId, setMembers)
-        : subscribeMembers(workspaceId, selectedFolderId, setMembers)
-    return unsub
-  }, [workspaceId, selectedFolderId])
+    if (isPortalUser && portalFolderId && !selectedFolderId) {
+      setSelectedFolderId(portalFolderId)
+    }
+  }, [isPortalUser, portalFolderId, selectedFolderId])
 
   // Reset page when search/folder/subfolder changes
   useEffect(() => setCurrentPage(1), [search, selectedFolderId, selectedSubfolderId, rowsPerPage])
 
   // Derive the Table Name column from the selected folder's roles
   const selectedFolder = useMemo(
-    () => (selectedFolderId !== '__all__' ? folders.find((f) => f.id === selectedFolderId) : undefined),
+    () => (selectedFolderId ? folders.find((f) => f.id === selectedFolderId && !f.parentFolderId) : undefined),
     [folders, selectedFolderId],
   )
   const tableNameCol = useMemo(
@@ -136,13 +147,67 @@ export function BulkGeneratorView() {
     [selectedFolder?.tableColumnRoles],
   )
 
-  // Subfolders of the selected root folder
+  // Subfolders (classes) of the selected school folder
   const subfolders = useMemo(() => {
     if (!selectedFolder) return []
     return folders
       .filter((f) => f.parentFolderId === selectedFolder.id)
       .sort((a, b) => a.name.localeCompare(b.name))
   }, [folders, selectedFolder])
+
+  const hasSubfolders = subfolders.length > 0
+
+  // Resolve exact server-side pack scope (`__idle__` = load NO member packs)
+  const memberScopeKey = useMemo<string>(() => {
+    if (!workspaceId || !foldersLoaded || !selectedFolder) return '__idle__'
+    if (hasSubfolders) {
+      if (!selectedSubfolderId) return '__idle__'
+      if (selectedSubfolderId === '__all__') return `${selectedFolder.id}::__all__`
+      if (!subfolders.some((sf) => sf.id === selectedSubfolderId)) return '__idle__'
+      return `${selectedFolder.id}::${selectedSubfolderId}`
+    }
+    // School without class subfolders -> load only its root member pack
+    return `${selectedFolder.id}::__root__`
+  }, [workspaceId, foldersLoaded, selectedFolder, hasSubfolders, selectedSubfolderId, subfolders])
+
+  // Subscribe ONLY to the chosen pack scope; cancel & clear stale data on every switch
+  useEffect(() => {
+    if (!workspaceId || memberScopeKey === '__idle__') {
+      setMembers([])
+      setLoadingMembers(false)
+      return
+    }
+
+    const sep = memberScopeKey.indexOf('::')
+    const targetFolderId = memberScopeKey.slice(0, sep)
+    const subToken = memberScopeKey.slice(sep + 2)
+    const targetSubfolderId: string | null | undefined =
+      subToken === '__all__' ? undefined : subToken === '__root__' ? null : subToken
+
+    let cancelled = false
+    setMembers([])
+    setLoadingMembers(true)
+
+    const unsub = subscribeMembers(
+      workspaceId,
+      targetFolderId,
+      (nextMembers) => {
+        if (cancelled) return
+        setMembers(nextMembers)
+        setLoadingMembers(false)
+      },
+      () => {
+        if (cancelled) return
+        setLoadingMembers(false)
+      },
+      targetSubfolderId,
+    )
+
+    return () => {
+      cancelled = true
+      unsub()
+    }
+  }, [workspaceId, memberScopeKey])
 
   // ── Filtering & pagination ────────────────────────────────────────────
   const filtered = useMemo(() => {
@@ -154,8 +219,8 @@ export function BulkGeneratorView() {
       return a.createdAt.localeCompare(b.createdAt)
     })
 
-    // 2. Filter by subfolder if one is selected
-    if (selectedSubfolderId !== '__all__') {
+    // 2. Filter by subfolder if a specific class is selected (safety guard alongside server filter)
+    if (selectedSubfolderId && selectedSubfolderId !== '__all__') {
       list = list.filter((m) => m.subfolderId === selectedSubfolderId)
     }
 
@@ -430,12 +495,27 @@ export function BulkGeneratorView() {
         {/* Folder selector */}
         <div className="flex items-center gap-1.5">
           <FolderIcon className="size-4 text-muted-foreground" />
-          <Select value={selectedFolderId} onValueChange={(v) => { if (v) { setSelectedFolderId(v); setSelectedSubfolderId('__all__'); setCards([]) } }}>
+          <Select
+            value={selectedFolderId || null}
+            onValueChange={(v) => {
+              if (!v || v === selectedFolderId) return
+              abortController?.abort()
+              setSelectedFolderId(v)
+              setSelectedSubfolderId('')
+              setMembers([])
+              setSelectedIds(new Set())
+              setCards([])
+              setFailedCount(0)
+            }}
+          >
             <SelectTrigger className="w-44 h-9 text-xs">
-              <SelectValue placeholder="Select folder" />
+              <SelectValue placeholder="Select folder">
+                {(val: string | null) =>
+                  val ? (rootFolders.find((f) => f.id === val)?.name ?? 'Select folder') : 'Select folder'
+                }
+              </SelectValue>
             </SelectTrigger>
             <SelectContent>
-              {!isPortalUser && <SelectItem value="__all__">All Members</SelectItem>}
               {rootFolders.map((f) => (
                 <SelectItem key={f.id} value={f.id}>{f.name}</SelectItem>
               ))}
@@ -447,9 +527,28 @@ export function BulkGeneratorView() {
         {subfolders.length > 0 && (
           <div className="flex items-center gap-1.5">
             <FolderIcon className="size-4 text-muted-foreground" />
-            <Select value={selectedSubfolderId} onValueChange={(v) => { if (v) { setSelectedSubfolderId(v); setCards([]) } }}>
+            <Select
+              value={selectedSubfolderId || null}
+              onValueChange={(v) => {
+                if (!v || v === selectedSubfolderId) return
+                abortController?.abort()
+                setSelectedSubfolderId(v)
+                setMembers([])
+                setSelectedIds(new Set())
+                setCards([])
+                setFailedCount(0)
+              }}
+            >
               <SelectTrigger className="w-44 h-9 text-xs">
-                <SelectValue placeholder="Select class" />
+                <SelectValue placeholder="Select Class">
+                  {(val: string | null) =>
+                    !val
+                      ? 'Select Class'
+                      : val === '__all__'
+                        ? 'All Classes'
+                        : (subfolders.find((sf) => sf.id === val)?.name ?? 'Select Class')
+                  }
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="__all__">All Classes</SelectItem>
@@ -464,7 +563,7 @@ export function BulkGeneratorView() {
         {/* Design selector */}
         <div className="flex items-center gap-1.5">
           <PaletteIcon className="size-4 text-muted-foreground" />
-          <Select value={selectedDesignId} onValueChange={(v) => { setSelectedDesignId(v); setCards([]) }}>
+          <Select value={selectedDesignId} onValueChange={(v) => { if (v) { setSelectedDesignId(v); setCards([]) } }}>
             <SelectTrigger className="w-44 h-9 text-xs">
               <SelectValue placeholder="Select design" />
             </SelectTrigger>
@@ -608,10 +707,24 @@ export function BulkGeneratorView() {
       </div>
 
       {/* ── Card grid ────────────────────────────────────────────── */}
-      {loadingData ? (
+      {loadingData || loadingMembers ? (
         <div className="flex items-center justify-center py-16">
           <Spinner className="size-6" />
         </div>
+      ) : memberScopeKey === '__idle__' ? (
+        <Empty className="flex-1 border border-dashed">
+          <EmptyHeader>
+            <EmptyMedia variant="icon"><FolderIcon /></EmptyMedia>
+            <EmptyTitle>
+              {!selectedFolder ? 'Select a school folder to begin' : 'Select a class to load members'}
+            </EmptyTitle>
+            <EmptyDescription>
+              {!selectedFolder
+                ? 'Choose a school folder above so only the records you need are loaded.'
+                : 'Choose a specific class or "All Classes" above to load student records.'}
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
       ) : filtered.length === 0 ? (
         <Empty className="flex-1 border border-dashed">
           <EmptyHeader>

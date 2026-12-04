@@ -130,12 +130,18 @@ export function FolderDetailView({ folderId }: Props) {
     return unsub
   }, [workspaceId, folderId])
 
-  // Subscribe to all folders (for subfolder panel + move dialog)
+  // Subscribe to all folders (keeps both current `folder` config and `subfolders` live after table/folder edits)
   useEffect(() => {
     if (!workspaceId) return
-    const unsub = subscribeFolders(workspaceId, setAllFolders)
+    const unsub = subscribeFolders(workspaceId, (folders) => {
+      setAllFolders(folders)
+      const current = folders.find((f) => f.id === folderId)
+      if (current) {
+        setFolder(current)
+      }
+    })
     return unsub
-  }, [workspaceId])
+  }, [workspaceId, folderId])
 
   // Subfolders of this folder
   const subfolders = useMemo(

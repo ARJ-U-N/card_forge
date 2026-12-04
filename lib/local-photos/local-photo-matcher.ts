@@ -294,7 +294,10 @@ export function extractDriveFileId(imageUrl: string): string | null {
  */
 export async function fetchDriveFilename(fileId: string): Promise<string | null> {
   try {
-    const res = await fetch(`/api/drive/metadata/${encodeURIComponent(fileId)}`)
+    const { getAuthHeaders } = await import('@/lib/drive-store/client-api')
+    const res = await fetch(`/api/drive/metadata/${encodeURIComponent(fileId)}`, {
+      headers: await getAuthHeaders(),
+    })
     if (!res.ok) return null
     const data = await res.json() as { name?: string }
     return data.name || null

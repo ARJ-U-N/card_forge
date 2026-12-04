@@ -22,6 +22,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import type { Folder } from '@/lib/models/types'
+import { getAuthHeaders } from '@/lib/drive-store/client-api'
 
 interface Props {
   open: boolean
@@ -49,17 +50,20 @@ export function ShareLinkDialog({
     if (!open) return
     setLoading(true)
     setCopied(false)
-    fetch('/api/parent-form/share', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        workspaceId,
-        folderId: folder.id,
-        subfolderId: subfolder.id,
-        folderName: folder.name,
-        subfolderName: subfolder.name,
-      }),
-    })
+    getAuthHeaders()
+      .then((authHeaders) =>
+        fetch('/api/parent-form/share', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            workspaceId,
+            folderId: folder.id,
+            subfolderId: subfolder.id,
+            folderName: folder.name,
+            subfolderName: subfolder.name,
+          }),
+        }),
+      )
       .then((res) => {
         if (!res.ok) throw new Error('API error')
         return res.json()
@@ -90,7 +94,7 @@ export function ShareLinkDialog({
     try {
       const res = await fetch('/api/parent-form/share', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...(await getAuthHeaders()) },
         body: JSON.stringify({ subfolderId: subfolder.id, enabled }),
       })
       if (!res.ok) throw new Error('API error')

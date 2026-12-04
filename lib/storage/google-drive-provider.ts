@@ -6,6 +6,7 @@
  * are never exposed to the client.
  */
 import type { StorageProvider, UploadResult } from './storage-provider'
+import { getAuthHeaders } from '@/lib/drive-store/client-api'
 
 const MAX_RETRIES = 3
 const RETRY_BASE_MS = 500
@@ -19,7 +20,10 @@ async function fetchWithRetry(
 
   for (let attempt = 0; attempt < retries; attempt++) {
     try {
-      const res = await fetch(url, init)
+      // Attach the Firebase ID token (refreshed per attempt) — Drive routes verify the caller.
+      const headers = new Headers(init.headers)
+      for (const [k, v] of Object.entries(await getAuthHeaders())) headers.set(k, v)
+      const res = await fetch(url, { ...init, headers })
       // Don't retry client errors (4xx) except 429 (rate limit)
       if (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 429)) {
         return res

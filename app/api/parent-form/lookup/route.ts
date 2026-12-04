@@ -1,15 +1,16 @@
 /**
  * GET /api/parent-form/lookup?token=...
  *
- * Public endpoint (no auth). Looks up a parent share by token,
- * loads the table definition from the MAIN College folder
- * (subfolders inherit the table), and returns everything the
- * parent form needs to render.
+ * Public endpoint (no auth). Looks up a parent share by token in Google Drive
+ * packs, loads the table definition from the MAIN College folder, and returns
+ * everything the parent form needs to render — ZERO Firestore usage.
  */
-
 import { NextResponse, type NextRequest } from 'next/server'
-import { getAdminFirestore } from '@/lib/firebase/admin'
-import { COLLECTIONS } from '@/lib/models/types'
+import {
+  listWorkspaceDesigns,
+  readGlobalIndex,
+  readWorkspaceIndex,
+} from '@/lib/drive-store/pack-store'
 
 export async function GET(request: NextRequest) {
   try {
@@ -18,39 +19,27 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Token is required.' }, { status: 400 })
     }
 
-    const db = getAdminFirestore()
-
-    // 1. Look up ParentShare by token
-    const shareSnap = await db
-      .collection(COLLECTIONS.parentShares)
-      .where('shareToken', '==', token)
-      .limit(1)
-      .get()
-
-    if (shareSnap.empty) {
+    const globalIdx = await readGlobalIndex()
+    const shareRef = globalIdx.shareTokens[token]
+    if (!shareRef) {
       return NextResponse.json({ error: 'Invalid share link.' }, { status: 404 })
     }
 
-    const share = shareSnap.docs[0].data()
+    const wsIdx = await readWorkspaceIndex(shareRef.workspaceId)
+    const share = wsIdx.parentShares[shareRef.subfolderId]
+    if (!share) {
+      return NextResponse.json({ error: 'Invalid share link.' }, { status: 404 })
+    }
 
     if (!share.enabled) {
       return NextResponse.json({ error: 'This share link has been disabled.' }, { status: 403 })
     }
 
-    // 2. Load table definition from the MAIN/root College folder
-    //    (subfolders inherit the table — they don't have their own)
-    const folderSnap = await db
-      .collection(COLLECTIONS.workspaces)
-      .doc(share.workspaceId)
-      .collection(COLLECTIONS.folders)
-      .doc(share.folderId)
-      .get()
-
-    if (!folderSnap.exists) {
+    const folder = wsIdx.folders[share.folderId]
+    if (!folder) {
       return NextResponse.json({ error: 'College folder not found.' }, { status: 404 })
     }
 
-    const folder = folderSnap.data()!
     const tableColumns: string[] = Array.isArray(folder.tableColumns) ? folder.tableColumns : []
     const tableColumnTypes: Record<string, string> = folder.tableColumnTypes ?? {}
 
@@ -61,21 +50,16 @@ export async function GET(request: NextRequest) {
       )
     }
 
-    // 3. Load a saved Design linked to this main folder (for ID preview)
-    const designSnap = await db
-      .collection(COLLECTIONS.workspaces)
-      .doc(share.workspaceId as string)
-      .collection(COLLECTIONS.designs)
-      .where('folderId', '==', share.folderId)
-      .orderBy('updatedAt', 'desc')
-      .limit(1)
-      .get()
+    const allDesigns = await listWorkspaceDesigns(share.workspaceId)
+    const matchingDesigns = allDesigns
+      .filter((d) => d.folderId === share.folderId)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 
     let design: Record<string, unknown> | null = null
-    if (!designSnap.empty) {
-      const d = designSnap.docs[0].data()
+    if (matchingDesigns.length > 0) {
+      const d = matchingDesigns[0]
       design = {
-        id: designSnap.docs[0].id,
+        id: d.id,
         cardConfiguration: d.cardConfiguration ?? null,
         frontDocument: d.frontDocument ?? null,
         backDocument: d.backDocument ?? null,

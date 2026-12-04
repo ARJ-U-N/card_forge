@@ -10,11 +10,10 @@ import type {
   Member,
 } from '@/lib/models/types'
 import {
-  BARCODE_MARGIN_PX,
-  BARCODE_BAR_WIDTH,
   BARCODE_NAME_BG_HEIGHT_MM,
   BARCODE_LABEL_FONT_SIZE_PX,
-  barcodeBarHeight,
+  encodeBarcodeModules,
+  computeBarcodeGeometry,
 } from '@/lib/barcode-layout'
 
 // ---------------------------------------------------------------------------
@@ -147,28 +146,6 @@ async function generateQRDataUrl(text: string, size: number, extraBorder = false
     const QRCode = await import('qrcode')
     // margin 0 = no library quiet zone; margin 2 adds ~2 module quiet zone for extra border
     return await QRCode.toDataURL(text || 'N/A', { width: size, margin: extraBorder ? 2 : 0 })
-  } catch {
-    return ''
-  }
-}
-
-async function generateBarcodeDataUrl(
-  text: string,
-  format: string,
-  width: number,
-  height: number,
-): Promise<string> {
-  try {
-    const JsBarcode = await import('jsbarcode')
-    const canvas = document.createElement('canvas')
-    JsBarcode.default(canvas, text || '0000', {
-      format,
-      width: BARCODE_BAR_WIDTH,
-      height: barcodeBarHeight(height),
-      displayValue: false,
-      margin: BARCODE_MARGIN_PX,
-    })
-    return canvas.toDataURL('image/png')
   } catch {
     return ''
   }
@@ -350,6 +327,9 @@ async function renderSide(
         const isPolygon = sides !== null
 
         let imgSrc = ''
+        // Barcode modules (drawn directly as rectangles below — no intermediate
+        // image, no double resampling, same geometry as Designer / Vector PDF)
+        let barcodeModules: string | null = null
 
         if (el.props.qrCode) {
           const fieldName = (el.props.fieldName as string) ?? 'employeeId'
@@ -360,7 +340,7 @@ async function renderSide(
           const fieldName = (el.props.fieldName as string) ?? 'employeeId'
           const bcText = resolveDynamicText(member, fieldName)
           const format = (el.props.barcodeFormat as string) ?? 'CODE128'
-          imgSrc = await generateBarcodeDataUrl(bcText, format, el.width, el.height)
+          barcodeModules = await encodeBarcodeModules(bcText, format)
         } else if (el.props.dynamic) {
           const fieldName = (el.props.fieldName as string) ?? 'profileImage'
           imgSrc = resolveDynamicImageSrc(member, fieldName)
@@ -429,6 +409,61 @@ async function renderSide(
             ctx.drawImage(img, el.x, el.y, el.width, el.height)
             ctx.restore()
           }
+        }
+
+        // Barcode: white box + bars drawn straight onto the card canvas using
+        // the shared geometry (proper quiet zones, module-based X-dimension).
+        // Use the card's actual physical mm dimensions (matching vector-pdf-renderer).
+        if (barcodeModules) {
+          const cardMmW = isVertical ? (config.cardHeightMm ?? 54) : (config.cardWidthMm ?? 85.6)
+          const cardMmH = isVertical ? (config.cardWidthMm ?? 85.6) : (config.cardHeightMm ?? 54)
+          const boxWMm = (el.width / w) * cardMmW
+          const boxHMm = (el.height / h) * cardMmH
+          const geo = computeBarcodeGeometry(barcodeModules, boxWMm, boxHMm)
+          const pxPerMmX = w / cardMmW
+          const pxPerMmY = h / cardMmH
+          ctx.save()
+          if (isCircle || isOval || isPolygon || hasRadius) {
+            applyClip()
+            ctx.clip()
+          }
+          ctx.fillStyle = '#ffffff'
+          ctx.fillRect(el.x, el.y, el.width, el.height)
+          ctx.fillStyle = '#000000'
+          const barY = el.y + geo.barTop * pxPerMmY
+          const barH = geo.barHeight * pxPerMmY
+          // Draw crisp, distortion-free bars on a high-DPI offscreen canvas
+          // where every module is an exact integer number of pixels (4 px/module)
+          // while preserving the exact shared left/right quiet zones and height.
+          const totalW = Math.max(1, Math.round((boxWMm / geo.xDim) * 4))
+          const totalH = Math.max(1, Math.round(el.height * 4))
+          const bcCanvas = document.createElement('canvas')
+          bcCanvas.width = totalW
+          bcCanvas.height = totalH
+          const bcCtx = bcCanvas.getContext('2d')
+          if (bcCtx) {
+            bcCtx.fillStyle = '#ffffff'
+            bcCtx.fillRect(0, 0, totalW, totalH)
+            bcCtx.fillStyle = '#000000'
+            const pxPerMmOffX = totalW / boxWMm
+            const pxPerMmOffY = totalH / boxHMm
+            const offBarY = Math.round(geo.barTop * pxPerMmOffY)
+            const offBarH = Math.round(geo.barHeight * pxPerMmOffY)
+            for (const b of geo.bars) {
+              bcCtx.fillRect(
+                Math.round(b.x * pxPerMmOffX),
+                offBarY,
+                Math.max(1, Math.round(b.width * pxPerMmOffX)),
+                offBarH,
+              )
+            }
+            ctx.drawImage(bcCanvas, el.x, el.y, el.width, el.height)
+          } else {
+            for (const b of geo.bars) {
+              ctx.fillRect(el.x + b.x * pxPerMmX, barY, b.width * pxPerMmX, barH)
+            }
+          }
+          ctx.restore()
         }
 
         // The rect is flush with the barcode container's bottom edge, same width.

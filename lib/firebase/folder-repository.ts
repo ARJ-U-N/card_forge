@@ -1,64 +1,11 @@
+import type { ColumnRoles, Folder } from '@/lib/models/types'
 import {
-  addDoc,
-  collection,
-  deleteDoc,
-  doc,
-  getCountFromServer,
-  getDoc,
-  getDocs,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  Timestamp,
-  updateDoc,
-  where,
-  writeBatch,
-  type DocumentData,
-  type DocumentSnapshot,
+  createDataSubscription,
+  dataApiGet,
+  dataApiPost,
+  notifyDataTopics,
   type Unsubscribe,
-} from 'firebase/firestore'
-import { getDb } from './client'
-import { COLLECTIONS, type ColumnRoles, type Folder } from '@/lib/models/types'
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-function foldersCol(workspaceId: string) {
-  return collection(getDb(), COLLECTIONS.workspaces, workspaceId, COLLECTIONS.folders)
-}
-
-function folderDoc(workspaceId: string, folderId: string) {
-  return doc(getDb(), COLLECTIONS.workspaces, workspaceId, COLLECTIONS.folders, folderId)
-}
-
-function membersCol(workspaceId: string) {
-  return collection(getDb(), COLLECTIONS.workspaces, workspaceId, COLLECTIONS.members)
-}
-
-function toIso(value: unknown): string {
-  if (value instanceof Timestamp) return value.toDate().toISOString()
-  return new Date().toISOString()
-}
-
-function mapFolder(snap: DocumentSnapshot<DocumentData>): Folder | null {
-  const d = snap.data()
-  if (!d) return null
-  return {
-    id: snap.id,
-    workspaceId: d.workspaceId,
-    name: d.name,
-    parentFolderId: d.parentFolderId ?? null,
-    tableColumns: Array.isArray(d.tableColumns) ? d.tableColumns : undefined,
-    tableColumnTypes: d.tableColumnTypes && typeof d.tableColumnTypes === 'object' ? d.tableColumnTypes : undefined,
-    tableColumnRoles: d.tableColumnRoles && typeof d.tableColumnRoles === 'object' ? d.tableColumnRoles : undefined,
-    folderTotalNumber: typeof d.folderTotalNumber === 'number' ? d.folderTotalNumber : undefined,
-    submittedAt: d.submittedAt ? toIso(d.submittedAt) : null,
-    editUnlocked: !!d.editUnlocked,
-    createdAt: toIso(d.createdAt),
-    updatedAt: toIso(d.updatedAt),
-  }
-}
+} from '@/lib/drive-store/client-api'
 
 // ---------------------------------------------------------------------------
 // CRUD
@@ -70,25 +17,14 @@ export async function createFolder(
   parentFolderId: string | null = null,
   folderTotalNumber: number = 0,
 ): Promise<string> {
-  console.log("CREATE FOLDER")
-  console.log("workspaceId:", workspaceId)
-  console.log("name:", name)
-  console.log("collection path:", [
-    COLLECTIONS.workspaces,
-    workspaceId,
-    COLLECTIONS.folders,
-  ])
-
-  const ref = await addDoc(foldersCol(workspaceId), {
+  const res = await dataApiPost<{ id: string }>('folders/create', {
     workspaceId,
     name,
     parentFolderId,
     folderTotalNumber,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
   })
-
-  return ref.id
+  notifyDataTopics(`folders:${workspaceId}`)
+  return res.id
 }
 
 export async function renameFolder(
@@ -96,45 +32,36 @@ export async function renameFolder(
   folderId: string,
   name: string,
 ): Promise<void> {
-  await updateDoc(folderDoc(workspaceId, folderId), {
+  await dataApiPost('folders/rename', {
+    workspaceId,
+    folderId,
     name,
-    updatedAt: serverTimestamp(),
   })
+  notifyDataTopics(`folders:${workspaceId}`)
 }
 
-/**
- * Mark a main College folder as submitted/locked.
- * After this, non-owner users cannot edit the folder or its data.
- */
 export async function submitFolder(
   workspaceId: string,
   folderId: string,
 ): Promise<void> {
-  await updateDoc(folderDoc(workspaceId, folderId), {
-    submittedAt: serverTimestamp(),
-    editUnlocked: false,
-    updatedAt: serverTimestamp(),
+  await dataApiPost('folders/submit', {
+    workspaceId,
+    folderId,
   })
+  notifyDataTopics(`folders:${workspaceId}`)
 }
 
-/**
- * Unlock a submitted folder for editing (admin approval).
- * Preserves submittedAt for audit; sets editUnlocked = true.
- */
 export async function unlockFolder(
   workspaceId: string,
   folderId: string,
 ): Promise<void> {
-  await updateDoc(folderDoc(workspaceId, folderId), {
-    editUnlocked: true,
-    updatedAt: serverTimestamp(),
+  await dataApiPost('folders/unlock', {
+    workspaceId,
+    folderId,
   })
+  notifyDataTopics(`folders:${workspaceId}`)
 }
 
-/**
- * Set or update a folder's table column definitions.
- * When `merge` is true, new columns are appended without removing existing ones.
- */
 export async function updateFolderColumns(
   workspaceId: string,
   folderId: string,
@@ -143,71 +70,45 @@ export async function updateFolderColumns(
   columnTypes?: Record<string, 'text' | 'image'>,
   columnRoles?: Record<string, ColumnRoles>,
 ): Promise<void> {
-  if (merge) {
-    const folder = await getFolder(workspaceId, folderId)
-    const existing = folder?.tableColumns ?? []
-    const existingSet = new Set(existing)
-    const merged = [...existing, ...columns.filter((c) => !existingSet.has(c))]
-    const updateData: Record<string, unknown> = {
-      tableColumns: merged,
-      updatedAt: serverTimestamp(),
-    }
-    if (columnTypes) updateData.tableColumnTypes = columnTypes
-    if (columnRoles) updateData.tableColumnRoles = columnRoles
-    await updateDoc(folderDoc(workspaceId, folderId), updateData)
-  } else {
-    const updateData: Record<string, unknown> = {
-      tableColumns: columns,
-      updatedAt: serverTimestamp(),
-    }
-    if (columnTypes) updateData.tableColumnTypes = columnTypes
-    if (columnRoles) updateData.tableColumnRoles = columnRoles
-    await updateDoc(folderDoc(workspaceId, folderId), updateData)
-  }
+  await dataApiPost('folders/update-columns', {
+    workspaceId,
+    folderId,
+    columns,
+    merge,
+    columnTypes,
+    columnRoles,
+  })
+  notifyDataTopics(`folders:${workspaceId}`)
 }
 
-/**
- * Deletes a folder, all its subfolders, and all members that belong to
- * the folder or any of its subfolders. Uses batched writes (max 500 ops).
- */
 export async function deleteFolder(
   workspaceId: string,
   folderId: string,
 ): Promise<void> {
-  const db = getDb()
-
-  // 1. Collect subfolder IDs
-  const subSnap = await getDocs(
-    query(foldersCol(workspaceId), where('parentFolderId', '==', folderId)),
+  await dataApiPost('folders/delete', {
+    workspaceId,
+    folderId,
+  })
+  notifyDataTopics(
+    `folders:${workspaceId}`,
+    `members-ws:${workspaceId}`,
+    `members-all:${workspaceId}`,
   )
-  const allFolderIds = [folderId, ...subSnap.docs.map((d) => d.id)]
-
-  // 2. Collect members in any of these folders
-  const memberSnap = await getDocs(
-    query(membersCol(workspaceId), where('folderId', 'in', allFolderIds.slice(0, 30))),
-  )
-
-  // 3. Batch delete everything
-  const batch = writeBatch(db)
-  for (const id of allFolderIds) {
-    batch.delete(folderDoc(workspaceId, id))
-  }
-  for (const memberDoc of memberSnap.docs) {
-    batch.delete(memberDoc.ref)
-  }
-  await batch.commit()
 }
 
 export async function getFolder(
   workspaceId: string,
   folderId: string,
 ): Promise<Folder | null> {
-  const snap = await getDoc(folderDoc(workspaceId, folderId))
-  return mapFolder(snap)
+  const res = await dataApiGet<{ folder: Folder | null }>('folders/single', {
+    workspaceId,
+    folderId,
+  })
+  return res.folder
 }
 
 // ---------------------------------------------------------------------------
-// Real-time subscriptions
+// Subscriptions
 // ---------------------------------------------------------------------------
 
 export function subscribeFolders(
@@ -215,14 +116,15 @@ export function subscribeFolders(
   onChange: (folders: Folder[]) => void,
   onError?: (error: Error) => void,
 ): Unsubscribe {
-  return onSnapshot(
-    foldersCol(workspaceId),
-    (snap) => {
-      const folders = snap.docs
-        .map(mapFolder)
-        .filter((f): f is Folder => f !== null)
-      onChange(folders)
+  return createDataSubscription(
+    [`folders:${workspaceId}`],
+    async () => {
+      const res = await dataApiGet<{ folders: Folder[] }>('folders', {
+        workspaceId,
+      })
+      return res.folders
     },
+    onChange,
     onError,
   )
 }
@@ -235,19 +137,20 @@ export async function getFolderMemberCount(
   workspaceId: string,
   folderId: string,
 ): Promise<number> {
-  const q = query(membersCol(workspaceId), where('folderId', '==', folderId))
-  const snap = await getCountFromServer(q)
-  return snap.data().count
+  const res = await dataApiGet<{ count: number }>('folders/member-count', {
+    workspaceId,
+    folderId,
+  })
+  return res.count
 }
 
 export async function getSubfolderCount(
   workspaceId: string,
   parentFolderId: string,
 ): Promise<number> {
-  const q = query(
-    foldersCol(workspaceId),
-    where('parentFolderId', '==', parentFolderId),
-  )
-  const snap = await getCountFromServer(q)
-  return snap.data().count
+  const res = await dataApiGet<{ count: number }>('folders/subfolder-count', {
+    workspaceId,
+    parentFolderId,
+  })
+  return res.count
 }

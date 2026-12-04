@@ -15,11 +15,16 @@ import {
   getAuthenticatedDriveClient,
   DriveNotConnectedError,
 } from '@/lib/firebase/drive-credentials'
+import { resolveCaller } from '@/lib/auth/server-auth'
 
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ fileId: string }> },
 ) {
+  const auth = await resolveCaller(request)
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error, code: auth.code }, { status: auth.status })
+  }
   try {
     const { fileId } = await params
 

@@ -10,8 +10,12 @@ import {
   getAuthenticatedDriveClient,
   DriveNotConnectedError,
 } from '@/lib/firebase/drive-credentials'
+import { requireOwnerCaller } from '@/lib/auth/server-auth'
 
 export async function POST(request: NextRequest) {
+  // Owner only (asset deletion is an owner action). Previously unauthenticated.
+  const { denied } = await requireOwnerCaller(request)
+  if (denied) return denied
   try {
     const body = await request.json()
     const { fileId } = body as { fileId?: string }

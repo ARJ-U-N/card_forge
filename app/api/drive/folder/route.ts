@@ -14,8 +14,11 @@ import {
   findOrCreateFolder,
   DriveNotConnectedError,
 } from '@/lib/firebase/drive-credentials'
+import { requireOwnerCaller } from '@/lib/auth/server-auth'
 
 export async function POST(request: NextRequest) {
+  const { caller, denied } = await requireOwnerCaller(request)
+  if (denied) return denied
   try {
     const body = await request.json()
     const { workspaceId, name, parentId } = body as {
@@ -29,6 +32,9 @@ export async function POST(request: NextRequest) {
         { error: 'Missing required fields: workspaceId, name' },
         { status: 400 },
       )
+    }
+    if (workspaceId !== caller.workspaceId) {
+      return NextResponse.json({ error: 'Forbidden: workspace mismatch' }, { status: 403 })
     }
 
     let folderId: string

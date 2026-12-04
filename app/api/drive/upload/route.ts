@@ -20,8 +20,14 @@ import {
   findOrCreateFolder,
   DriveNotConnectedError,
 } from '@/lib/firebase/drive-credentials'
+import { resolveCaller } from '@/lib/auth/server-auth'
 
 export async function POST(request: NextRequest) {
+  // Owner or portal collaborator only; uploads go into the caller's own workspace.
+  const auth = await resolveCaller(request)
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error, code: auth.code }, { status: auth.status })
+  }
   try {
     const formData = await request.formData()
     const file = formData.get('file') as File | null
@@ -34,6 +40,9 @@ export async function POST(request: NextRequest) {
         { error: 'Missing required fields: file, workspaceId' },
         { status: 400 },
       )
+    }
+    if (workspaceId !== auth.caller.workspaceId) {
+      return NextResponse.json({ error: 'Forbidden: workspace mismatch' }, { status: 403 })
     }
 
     const { drive } = await getAuthenticatedDriveClient()

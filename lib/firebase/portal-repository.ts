@@ -1,37 +1,26 @@
+import type { Portal } from '@/lib/models/types'
 import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  Timestamp,
-  updateDoc,
-  where,
-  type DocumentData,
-  type DocumentSnapshot,
+  createDataSubscription,
+  dataApiGet,
+  dataApiPost,
+  notifyDataTopics,
   type Unsubscribe,
-} from 'firebase/firestore'
-import { getDb } from './client'
-import { COLLECTIONS, type Portal } from '@/lib/models/types'
+} from '@/lib/drive-store/client-api'
 
 // ---------------------------------------------------------------------------
-// Crypto helpers (client-side, Web Crypto API)
+// Crypto helpers (isomorphic: works in browser Web Crypto & Node)
 // ---------------------------------------------------------------------------
 
-/** Generate a cryptographically random URL-safe token (32 bytes → 43 chars). */
 export function generatePortalToken(): string {
   const bytes = new Uint8Array(32)
   crypto.getRandomValues(bytes)
-  // Base64url encode
-  const base64 = btoa(String.fromCharCode(...bytes))
+  const base64 =
+    typeof btoa === 'function'
+      ? btoa(String.fromCharCode(...bytes))
+      : Buffer.from(bytes).toString('base64')
   return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
-/** SHA-256 hash of a plain-text PIN → hex string. */
 export async function hashPin(pin: string): Promise<string> {
   const encoder = new TextEncoder()
   const data = encoder.encode(pin)
@@ -41,80 +30,21 @@ export async function hashPin(pin: string): Promise<string> {
 }
 
 // ---------------------------------------------------------------------------
-// Firestore helpers
-// ---------------------------------------------------------------------------
-
-function portalsCol() {
-  return collection(getDb(), COLLECTIONS.portals)
-}
-
-function portalDoc(portalId: string) {
-  return doc(getDb(), COLLECTIONS.portals, portalId)
-}
-
-function toIso(value: unknown): string {
-  if (value instanceof Timestamp) return value.toDate().toISOString()
-  return new Date().toISOString()
-}
-
-function mapPortal(snap: DocumentSnapshot<DocumentData>): Portal | null {
-  const d = snap.data()
-  if (!d) return null
-  return {
-    id: snap.id,
-    workspaceId: d.workspaceId ?? '',
-    folderId: d.folderId ?? '',
-    folderName: d.folderName ?? '',
-    enabled: d.enabled ?? false,
-    portalToken: d.portalToken ?? '',
-    pinHash: d.pinHash ?? '',
-    collaboratorEmail: d.collaboratorEmail ?? '',
-    notificationEnabled: d.notificationEnabled ?? false,
-    createdAt: toIso(d.createdAt),
-    updatedAt: toIso(d.updatedAt),
-  }
-}
-
-// ---------------------------------------------------------------------------
 // CRUD — Portal documents are keyed by folderId
 // ---------------------------------------------------------------------------
 
-/**
- * Get or create the portal document for a main College folder.
- * Each main folder has exactly one portal (keyed by folderId).
- */
 export async function getOrCreatePortal(
   workspaceId: string,
   folderId: string,
   folderName: string,
 ): Promise<Portal> {
-  const ref = portalDoc(folderId)
-  const snap = await getDoc(ref)
-  if (snap.exists()) {
-    return mapPortal(snap)!
-  }
-
-  // Create default portal (disabled)
-  const token = generatePortalToken()
-  const defaultPin = '0000'
-  const pinH = await hashPin(defaultPin)
-
-  const data = {
+  const res = await dataApiPost<{ portal: Portal }>('portals/get-or-create', {
     workspaceId,
     folderId,
     folderName,
-    enabled: false,
-    portalToken: token,
-    pinHash: pinH,
-    collaboratorEmail: '',
-    notificationEnabled: false,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  }
-
-  await setDoc(ref, data)
-  const created = await getDoc(ref)
-  return mapPortal(created)!
+  })
+  notifyDataTopics(`portal:${folderId}`, `portals-ws:${workspaceId}`)
+  return res.portal
 }
 
 export function subscribePortal(
@@ -122,7 +52,17 @@ export function subscribePortal(
   onChange: (portal: Portal | null) => void,
   onError?: (error: Error) => void,
 ): Unsubscribe {
-  return onSnapshot(portalDoc(folderId), (snap) => onChange(mapPortal(snap)), onError)
+  return createDataSubscription(
+    [`portal:${folderId}`, 'portals-any'],
+    async () => {
+      const res = await dataApiGet<{ portal: Portal | null }>('portals/by-folder', {
+        folderId,
+      })
+      return res.portal
+    },
+    onChange,
+    onError,
+  )
 }
 
 export async function updatePortalSettings(
@@ -134,10 +74,11 @@ export async function updatePortalSettings(
     folderName: string
   }>,
 ): Promise<void> {
-  await updateDoc(portalDoc(folderId), {
-    ...updates,
-    updatedAt: serverTimestamp(),
+  await dataApiPost('portals/update-settings', {
+    folderId,
+    updates,
   })
+  notifyDataTopics(`portal:${folderId}`, 'portals-any')
 }
 
 export async function updatePortalPin(
@@ -145,52 +86,51 @@ export async function updatePortalPin(
   newPin: string,
 ): Promise<void> {
   const pinH = await hashPin(newPin)
-  await updateDoc(portalDoc(folderId), {
+  await dataApiPost('portals/update-pin', {
+    folderId,
     pinHash: pinH,
-    updatedAt: serverTimestamp(),
   })
+  notifyDataTopics(`portal:${folderId}`, 'portals-any')
 }
 
 export async function regeneratePortalToken(
   folderId: string,
 ): Promise<string> {
-  const token = generatePortalToken()
-  await updateDoc(portalDoc(folderId), {
-    portalToken: token,
-    updatedAt: serverTimestamp(),
+  const res = await dataApiPost<{ token: string }>('portals/regenerate-token', {
+    folderId,
   })
-  return token
+  notifyDataTopics(`portal:${folderId}`, 'portals-any')
+  return res.token
 }
 
-/** Delete a portal configuration. Only removes the portal doc — does NOT affect folder/members/designs. */
 export async function deletePortal(folderId: string): Promise<void> {
-  await deleteDoc(portalDoc(folderId))
+  await dataApiPost('portals/delete', {
+    folderId,
+  })
+  notifyDataTopics(`portal:${folderId}`, 'portals-any')
 }
 
 // ---------------------------------------------------------------------------
 // Workspace-level queries
 // ---------------------------------------------------------------------------
 
-/** Get all portals belonging to a workspace. */
 export async function getPortalsForWorkspace(workspaceId: string): Promise<Portal[]> {
-  const q = query(portalsCol(), where('workspaceId', '==', workspaceId))
-  const snap = await getDocs(q)
-  return snap.docs.map(mapPortal).filter((p): p is Portal => p !== null)
+  const res = await dataApiGet<{ portals: Portal[] }>('portals', { workspaceId })
+  return res.portals
 }
 
-/** Real-time subscription to all portals in a workspace. */
 export function subscribePortalsForWorkspace(
   workspaceId: string,
   onChange: (portals: Portal[]) => void,
   onError?: (error: Error) => void,
 ): Unsubscribe {
-  const q = query(portalsCol(), where('workspaceId', '==', workspaceId))
-  return onSnapshot(
-    q,
-    (snap) => {
-      const portals = snap.docs.map(mapPortal).filter((p): p is Portal => p !== null)
-      onChange(portals)
+  return createDataSubscription(
+    [`portals-ws:${workspaceId}`, 'portals-any'],
+    async () => {
+      const res = await dataApiGet<{ portals: Portal[] }>('portals', { workspaceId })
+      return res.portals
     },
+    onChange,
     onError,
   )
 }
@@ -200,19 +140,22 @@ export function subscribePortalsForWorkspace(
 // ---------------------------------------------------------------------------
 
 export async function getPortalByToken(token: string): Promise<Portal | null> {
-  const q = query(portalsCol(), where('portalToken', '==', token))
-  const snap = await getDocs(q)
-  if (snap.empty) return null
-  return mapPortal(snap.docs[0])
+  const res = await dataApiGet<{ portal: Portal | null }>(
+    'public-portal',
+    { token },
+    false,
+  )
+  return res.portal
 }
 
 export async function verifyPortalPin(
   portalId: string,
   pin: string,
 ): Promise<boolean> {
-  const snap = await getDoc(portalDoc(portalId))
-  const data = snap.data()
-  if (!data) return false
-  const inputHash = await hashPin(pin)
-  return data.pinHash === inputHash
+  const res = await dataApiPost<{ valid: boolean }>(
+    'public-portal/verify-pin',
+    { portalId, pin },
+    false,
+  )
+  return res.valid
 }

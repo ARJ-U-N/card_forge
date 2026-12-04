@@ -9,7 +9,7 @@ import type {
   Member,
 } from '@/lib/models/types'
 import { resolveDynamicText } from '@/lib/card-renderer'
-import { BARCODE_MARGIN_PX, BARCODE_BAR_WIDTH, barcodeBarHeight } from '@/lib/barcode-layout'
+import { encodeBarcodeModules, computeBarcodeGeometry, BARCODE_MIN_X_MM, type BarcodeGeometry } from '@/lib/barcode-layout'
 
 // CR-80 defaults (pixels): 324 × 204
 const DEFAULT_CARD_W = 324
@@ -421,6 +421,25 @@ export function CardCanvas({
     return map
   }, [members, doc.elements, maxLengthPreviewIds])
 
+  // ── Barcode preview values: use real member data (longest value = densest
+  //    barcode) so the preview matches generated output. Designer-only.
+  const barcodePreviewValues = useMemo(() => {
+    const map = new Map<string, string>()
+    if (!members || members.length === 0) return map
+    for (const el of doc.elements) {
+      if (el.type !== 'image' || !el.props.barcode) continue
+      const fieldName = (el.props.fieldName as string) ?? 'employeeId'
+      if (map.has(fieldName)) continue
+      let longest = ''
+      for (const m of members) {
+        const val = resolveDynamicText(m, fieldName)
+        if (val && !val.startsWith('{') && val.length > longest.length) longest = val
+      }
+      if (longest) map.set(fieldName, longest)
+    }
+    return map
+  }, [members, doc.elements])
+
   // ── Element renderers ─────────────────────────────────────────────────
   const renderElement = (el: CanvasElement) => {
     if (!el.visible) return null
@@ -572,8 +591,11 @@ export function CardCanvas({
             ) : isBarcode ? (
               <BarcodePreview
                 fieldName={(el.props.fieldName as string) ?? 'employeeId'}
+                value={barcodePreviewValues.get((el.props.fieldName as string) ?? 'employeeId')}
                 format={(el.props.barcodeFormat as string) ?? 'CODE128'}
                 width={el.width} height={el.height}
+                boxWMm={(el.width / cardW) * (isVertical ? (config.cardHeightMm ?? 54) : (config.cardWidthMm ?? 85.6))}
+                boxHMm={(el.height / cardH) * (isVertical ? (config.cardWidthMm ?? 85.6) : (config.cardHeightMm ?? 54))}
                 needName={!!el.props.needName}
               />
             ) : previewSrc ? (
@@ -818,30 +840,41 @@ function QRPreview({ fieldName, width, height, extraBorder, cornerRadius }: {
 }
 
 // ── Barcode Preview ────────────────────────────────────────────────────
-function BarcodePreview({ fieldName, format, width, height, needName }: { fieldName: string; format: string; width: number; height: number; needName: boolean }) {
-  const svgRef = useRef<SVGSVGElement>(null)
+function BarcodePreview({ fieldName, value, format, width, height, boxWMm, boxHMm, needName }: { fieldName: string; value?: string; format: string; width: number; height: number; boxWMm: number; boxHMm: number; needName: boolean }) {
+  const [geo, setGeo] = useState<BarcodeGeometry | null>(null)
+  const text = value || `{${fieldName}}`
 
   useEffect(() => {
-    if (!svgRef.current) return
-    import('jsbarcode').then((JsBarcode) => {
-      try {
-        JsBarcode.default(svgRef.current, `{${fieldName}}`, {
-          format: format as string,
-          width: BARCODE_BAR_WIDTH,
-          height: barcodeBarHeight(height),
-          displayValue: false,
-          margin: BARCODE_MARGIN_PX,
-          background: '#ffffff',
-        })
-      } catch {
-        // Invalid format fallback
-      }
+    let cancelled = false
+    encodeBarcodeModules(text, format).then((modules) => {
+      if (cancelled) return
+      // Exact same physical mm box as Normal PDF and Vector PDF
+      setGeo(modules ? computeBarcodeGeometry(modules, boxWMm, boxHMm) : null)
     })
-  }, [fieldName, format, width, height, needName])
+    return () => { cancelled = true }
+  }, [text, format, boxWMm, boxHMm])
+
+  const pxPerMmX = boxWMm > 0 ? width / boxWMm : PX_PER_MM
+  const pxPerMmY = boxHMm > 0 ? height / boxHMm : PX_PER_MM
 
   return (
     <div className="relative flex size-full flex-col items-center bg-white">
-      <svg ref={svgRef} className="size-full" />
+      <svg className="size-full" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none">
+        {geo && geo.bars.map((b, i) => (
+          <rect key={i}
+            x={b.x * pxPerMmX} y={geo.barTop * pxPerMmY}
+            width={b.width * pxPerMmX} height={geo.barHeight * pxPerMmY}
+            fill="#000000" />
+        ))}
+      </svg>
+      {geo?.tooDense && (
+        <div
+          className="absolute right-0.5 top-0.5 rounded bg-amber-500 px-1 text-[7px] font-medium leading-tight text-white pointer-events-none"
+          title={`Barcode bars are ${geo.xDim.toFixed(3)} mm wide (recommended ≥ ${BARCODE_MIN_X_MM} mm). Widen this barcode element for reliable scanning.`}
+        >
+          Too dense
+        </div>
+      )}
       {needName && (
         <div className="absolute top-full left-0 w-full bg-white text-center text-[8px] leading-tight text-black truncate px-1 py-0.5">
           {fieldName}
